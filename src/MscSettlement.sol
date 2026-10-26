@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Dai Foundation
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+pragma solidity ^0.8.24;
+
+interface VatLike {
+    function live() external view returns (uint256);
+    function hope(address usr) external;
+    function suck(address u, address v, uint256 rad) external;
+}
+
+interface UsdsJoinLike {
+    function vat() external view returns (address);
+    function usds() external view returns (address);
+    function join(address usr, uint256 wad) external;
+    function exit(address usr, uint256 wad) external;
+}
+
+interface GemLike {
+    function approve(address spender, uint256 value) external returns (bool);
+    function transferFrom(address from, address to, uint256 value) external returns (bool);
+}
+
+interface AllocatorVaultLike {
+    function ilk() external view returns (bytes32);
+    function buffer() external view returns (address);
+    function draw(uint256 wad) external;
+}
+
+/// @title MscSettlement
+/// @notice Executes approved Monthly Settlement Cycle (MSC) legs between Sky Core and a Prime outside of ordinary
+///         executive spells.
+/// @dev A settlement is made of gross legs that are never netted against each other:
+///      - `PrimeToCore` draws USDS from the Prime's AllocatorVault into its AllocatorBuffer, pulls it into this
+///        contract and joins it into the Vow. The Prime's debt and Core's surplus both increase by the amount.
+///      - `CoreToPrime` sucks internal dai from the Vow into this contract and exits it as USDS to the Prime's
+///        configured recipient, normally its SubProxy. The Vow's `sin` increases by the amount.
+///      Amounts are calculated, challenged and approved off-chain. Approvers record each approved leg on-chain,
+///      operators execute it once its delay has elapsed, and governance (wards) controls every route, limit and role.
+///      Nothing executes while `stopped` is set or the Vat is not live.
+contract MscSettlement {
+    // --- Types ---
+
+    /// @notice Direction of a settlement leg.
+    enum Leg {
+        PrimeToCore, // The Prime pays Core: a vault draw joined into the Vow
+        CoreToPrime // Core pays the Prime: a Vow suck exited to the recipient
+    }
+
+    /// @notice Lifecycle state of a settlement leg.
+    enum Status {
+        None, // Never approved
+        Pending, // Approved and waiting for execution
+        Done, // Executed
+        Cancelled // Cancelled before execution
+    }
+
+    /// @notice Fixed settlement route of a counterparty, keyed by ilk.
+    /// @dev A route with only `recipient` set describes an approved MSC recipient that is not a Prime: it can be
+    ///      paid but never drawn from.
+    struct Route {
+        address vault; // AllocatorVault drawn from by `PrimeToCore` legs; its `ilk()` must equal the key
+        address buffer; // AllocatorBuffer the vault mints into; read from the vault when it is filed
+        address recipient; // Only allowed destination of `CoreToPrime` legs, normally the Prime's SubProxy
+    }
+
+    /// @notice An approved settlement leg.
+    struct Settlement {
+        bytes32 ilk; // Route key
+        Leg leg; // Direction
+        Status status; // Lifecycle state
+        uint256 wad; // Amount in USDS with 18 decimals
+        uint256 eta; // Earliest timestamp at which the leg can be executed
+        uint256 prior; // Id of a leg that must be `Done` before this one executes; 0 for none
+        bytes32 ref; // Off-chain reference such as the settlement cycle; unique per `(ilk, leg)`
+        bytes32 route; // Route hash at approval time; execution requires the route to be unchanged
+    }
+
+    // --- Storage ---
+
+    /// @notice Admin addresses, expected to be the PauseProxy and the Mom.
+    mapping(address => uint256) public wards;
+    /// @notice Addresses allowed to approve and cancel settlement legs.
+    mapping(address => uint256) public approvers;
+    /// @notice Addresses allowed to execute approved settlement legs.
+    mapping(address => uint256) public operators;
+    /// @notice Settlement routes keyed by ilk.
+    mapping(bytes32 => Route) public routes;
+    /// @notice Max amount per ilk and leg that can be executed within one window. Defaults to 0: nothing executes.
+    mapping(bytes32 => mapping(Leg => uint256)) public cap;
+    /// @notice Amount per ilk and leg already executed within a window, keyed by window index.
+    mapping(bytes32 => mapping(Leg => mapping(uint256 => uint256))) public spent;
+    /// @notice Settlement legs keyed by id. Ids start at 1.
+    mapping(uint256 => Settlement) public settlements;
+    /// @notice Id of the pending or done leg registered under `keccak256(abi.encode(ilk, leg, ref))`, 0 if none.
+    mapping(bytes32 => uint256) public lookup;
+    /// @notice Last assigned settlement id.
+    uint256 public count;
+    /// @notice Halts approvals and executions when non-zero. Cancellations stay available.
+    uint256 public stopped;
+    /// @notice Seconds that must elapse between the approval and the execution of a leg.
+    uint256 public delay;
+    /// @notice Length in seconds of a cap window, counted from the Unix epoch. 0 means caps never reset.
+    uint256 public window;
+
+    // --- Constants ---
+
+    uint256 internal constant RAY = 10 ** 27;
+
+    // --- Immutables ---
+
+    /// @notice The Vat.
+    VatLike public immutable vat;
+    /// @notice The UsdsJoin adapter.
+    UsdsJoinLike public immutable usdsJoin;
+    /// @notice The USDS token.
+    GemLike public immutable usds;
+    /// @notice The Vow. It receives `PrimeToCore` joins and books the `sin` of `CoreToPrime` payments.
+    address public immutable vow;
+
+    // --- Events ---
+
+    /// @notice `usr` was granted admin access.
+    /// @param usr The address.
+    event Rely(address indexed usr);
+    /// @notice `usr` lost admin access.
+    /// @param usr The address.
+    event Deny(address indexed usr);
+    /// @notice `usr` was granted approver access.
+    /// @param usr The address.
+    event AddApprover(address indexed usr);
+    /// @notice `usr` lost approver access.
+    /// @param usr The address.
+    event RemoveApprover(address indexed usr);
+    /// @notice `usr` was granted operator access.
+    /// @param usr The address.
+    event AddOperator(address indexed usr);
+    /// @notice `usr` lost operator access.
+    /// @param usr The address.
+    event RemoveOperator(address indexed usr);
+    /// @notice A global parameter was set.
+    /// @param what The parameter name.
+    /// @param data The new value.
+    event File(bytes32 indexed what, uint256 data);
+    /// @notice A route address of `ilk` was set.
+    /// @param ilk The route key.
+    /// @param what The route element name.
+    /// @param data The new address.
+    event File(bytes32 indexed ilk, bytes32 indexed what, address data);
+    /// @notice A limit of `ilk` was set.
+    /// @param ilk The route key.
+    /// @param what The limit name.
+    /// @param data The new value.
+    event File(bytes32 indexed ilk, bytes32 indexed what, uint256 data);
+    /// @notice A settlement leg was approved.
+    /// @param id Id of the leg.
+    /// @param ilk Route key.
+    /// @param leg Direction.
+    /// @param wad Amount in USDS with 18 decimals.
+    /// @param eta Earliest execution timestamp.
+    /// @param prior Id of the leg that must execute first, 0 for none.
+    /// @param ref Off-chain reference.
+    event Approve(
+        uint256 indexed id, bytes32 indexed ilk, Leg indexed leg, uint256 wad, uint256 eta, uint256 prior, bytes32 ref
+    );
+    /// @notice A pending settlement leg was cancelled.
+    /// @param id Id of the leg.
+    event Cancel(uint256 indexed id);
+    /// @notice A settlement leg was executed.
+    /// @param id Id of the leg.
+    /// @param ilk Route key.
+    /// @param leg Direction.
+    /// @param wad Amount in USDS with 18 decimals.
+    /// @param to Where the value went: the Vow for `PrimeToCore`, the recipient for `CoreToPrime`.
+    event Exec(uint256 indexed id, bytes32 indexed ilk, Leg indexed leg, uint256 wad, address to);
+
+    // --- Modifiers ---
+
+    modifier auth() {
+        require(wards[msg.sender] == 1, "MscSettlement/not-authorized");
+        _;
+    }
+
+    // --- Constructor ---
+
+    /// @param usdsJoin_ The UsdsJoin adapter. The Vat and the USDS token are read from it.
+    /// @param vow_ The Vow.
+    constructor(address usdsJoin_, address vow_) {
+        wards[msg.sender] = 1;
+        emit Rely(msg.sender);
+
+        usdsJoin = UsdsJoinLike(usdsJoin_);
+        vat = VatLike(usdsJoin.vat());
+        usds = GemLike(usdsJoin.usds());
+        vow = vow_;
+
+        // Let UsdsJoin move this contract's internal dai on `exit` and burn its USDS on `join`.
+        vat.hope(usdsJoin_);
+        require(usds.approve(usdsJoin_, type(uint256).max), "MscSettlement/approve-failed");
+    }
+
+    // --- Administration ---
+
+    /// @notice Grants admin access to `usr`.
+    /// @param usr The address.
+    function rely(address usr) external auth {
+        wards[usr] = 1;
+        emit Rely(usr);
+    }
+
+    /// @notice Revokes admin access from `usr`.
+    /// @param usr The address.
+    function deny(address usr) external auth {
+        wards[usr] = 0;
+        emit Deny(usr);
+    }
+
+    /// @notice Allows `usr` to approve and cancel settlement legs.
+    /// @param usr The address.
+    function addApprover(address usr) external auth {
+        approvers[usr] = 1;
+        emit AddApprover(usr);
+    }
+
+    /// @notice Stops `usr` from approving and cancelling settlement legs.
+    /// @param usr The address.
+    function removeApprover(address usr) external auth {
+        approvers[usr] = 0;
+        emit RemoveApprover(usr);
+    }
+
+    /// @notice Allows `usr` to execute approved settlement legs.
+    /// @param usr The address.
+    function addOperator(address usr) external auth {
+        operators[usr] = 1;
+        emit AddOperator(usr);
+    }
+
+    /// @notice Stops `usr` from executing approved settlement legs.
+    /// @param usr The address.
+    function removeOperator(address usr) external auth {
+        operators[usr] = 0;
+        emit RemoveOperator(usr);
+    }
+
+    /// @notice Sets a global parameter.
+    /// @param what `"stopped"` (non-zero halts approvals and executions), `"delay"` or `"window"`.
+    /// @param data The new value.
+    function file(bytes32 what, uint256 data) external auth {
+        if (what == "stopped") stopped = data;
+        else if (what == "delay") delay = data;
+        else if (what == "window") window = data;
+        else revert("MscSettlement/file-unrecognized-param");
+        emit File(what, data);
+    }
+
+    /// @notice Sets a route address of `ilk`.
+    /// @dev Filing `"vault"` also stores the vault's buffer. Any change invalidates the pending legs of `ilk` until
+    ///      the route is restored or they are cancelled and re-approved.
+    /// @param ilk The route key. It must equal the vault's `ilk()` when a vault is filed.
+    /// @param what `"vault"` or `"recipient"`.
+    /// @param data The new address. Zero clears the route element.
+    function file(bytes32 ilk, bytes32 what, address data) external auth {
+        Route storage r = routes[ilk];
+        if (what == "vault") {
+            if (data != address(0)) {
+                require(AllocatorVaultLike(data).ilk() == ilk, "MscSettlement/ilk-mismatch");
+                r.buffer = AllocatorVaultLike(data).buffer();
+            } else {
+                r.buffer = address(0);
+            }
+            r.vault = data;
+        } else if (what == "recipient") {
+            r.recipient = data;
+        } else {
+            revert("MscSettlement/file-unrecognized-param");
+        }
+        emit File(ilk, what, data);
+    }
+
+    /// @notice Sets a limit of `ilk`.
+    /// @param ilk The route key.
+    /// @param what `"capPrimeToCore"` or `"capCoreToPrime"`: max amount of that leg executable within one window.
+    /// @param data The new value in USDS with 18 decimals.
+    function file(bytes32 ilk, bytes32 what, uint256 data) external auth {
+        if (what == "capPrimeToCore") cap[ilk][Leg.PrimeToCore] = data;
+        else if (what == "capCoreToPrime") cap[ilk][Leg.CoreToPrime] = data;
+        else revert("MscSettlement/file-unrecognized-param");
+        emit File(ilk, what, data);
+    }
+
+    // --- Settlement approval ---
+
+    /// @notice Records an approved settlement leg so that an operator can execute it once `delay` has elapsed.
+    /// @dev The leg is bound to the current route of `ilk` and executes against it verbatim. Approvers are trusted
+    ///      to submit the amounts approved off-chain; caps bound the damage of a wrong submission.
+    /// @param ilk Route key of the counterparty.
+    /// @param leg Direction of the leg.
+    /// @param wad Amount in USDS with 18 decimals.
+    /// @param ref Off-chain reference such as the settlement cycle. Only one pending or done leg can exist per
+    ///            `(ilk, leg, ref)`, so a correction of an executed leg needs a new reference.
+    /// @param prior Id of any leg that must be executed before this one, 0 for none.
+    /// @return id Id of the new leg.
+    function approve(bytes32 ilk, Leg leg, uint256 wad, bytes32 ref, uint256 prior) external returns (uint256 id) {
+        require(approvers[msg.sender] == 1, "MscSettlement/not-approver");
+        require(stopped == 0, "MscSettlement/stopped");
+        require(wad > 0, "MscSettlement/zero-wad");
+
+        Route storage r = routes[ilk];
+        require(
+            leg == Leg.PrimeToCore ? r.vault != address(0) : r.recipient != address(0), "MscSettlement/route-not-set"
+        );
+        Status priorStatus = settlements[prior].status;
+        require(
+            prior == 0 || priorStatus == Status.Pending || priorStatus == Status.Done, "MscSettlement/invalid-prior"
+        );
+        bytes32 key = keccak256(abi.encode(ilk, leg, ref));
+        require(lookup[key] == 0, "MscSettlement/ref-already-used");
+
+        id = ++count;
+        lookup[key] = id;
+        uint256 eta = block.timestamp + delay;
+        settlements[id] = Settlement({
+            ilk: ilk, leg: leg, status: Status.Pending, wad: wad, eta: eta, prior: prior, ref: ref, route: _route(ilk)
+        });
+        emit Approve(id, ilk, leg, wad, eta, prior, ref);
+    }
+
+    /// @notice Cancels a pending settlement leg and frees its reference.
+    /// @dev Available to approvers and wards, also while stopped. Legs that depend on `id` can no longer execute.
+    /// @param id Id of the leg.
+    function cancel(uint256 id) external {
+        require(approvers[msg.sender] == 1 || wards[msg.sender] == 1, "MscSettlement/not-authorized");
+        Settlement storage s = settlements[id];
+        require(s.status == Status.Pending, "MscSettlement/not-pending");
+        s.status = Status.Cancelled;
+        delete lookup[keccak256(abi.encode(s.ilk, s.leg, s.ref))];
+        emit Cancel(id);
+    }
+
+    // --- Settlement execution ---
+
+    /// @notice Executes a pending settlement leg.
+    /// @dev The whole leg completes atomically or the call reverts and the leg stays pending, for example when
+    ///      the Prime's debt ceiling has no headroom for a `PrimeToCore` draw.
+    ///      Requirements:
+    ///      - The caller is an operator, the contract is not stopped and the Vat is live.
+    ///      - The leg is pending, its `eta` has passed and its `prior` leg, if any, is done.
+    ///      - The route of its `ilk` is unchanged since approval.
+    ///      - The amount fits in the remaining cap of `(ilk, leg)` for the current window.
+    /// @param id Id of the leg.
+    function exec(uint256 id) external {
+        require(operators[msg.sender] == 1, "MscSettlement/not-operator");
+        require(stopped == 0, "MscSettlement/stopped");
+        require(vat.live() == 1, "MscSettlement/vat-not-live");
+
+        Settlement storage s = settlements[id];
+        require(s.status == Status.Pending, "MscSettlement/not-pending");
+        require(block.timestamp >= s.eta, "MscSettlement/premature");
+        require(s.prior == 0 || settlements[s.prior].status == Status.Done, "MscSettlement/prior-not-done");
+        require(s.route == _route(s.ilk), "MscSettlement/route-changed");
+
+        uint256 epoch = window == 0 ? 0 : block.timestamp / window;
+        uint256 total = spent[s.ilk][s.leg][epoch] + s.wad;
+        require(total <= cap[s.ilk][s.leg], "MscSettlement/cap-exceeded");
+        spent[s.ilk][s.leg][epoch] = total;
+
+        s.status = Status.Done;
+
+        Route storage r = routes[s.ilk];
+        address to;
+        if (s.leg == Leg.PrimeToCore) {
+            // Increase the Prime's debt and mint the USDS into its buffer, then pull it and credit the Vow.
+            AllocatorVaultLike(r.vault).draw(s.wad);
+            // Pulling from the buffer relies on the allowance granted by its wards to this contract.
+            // forge-lint: disable-next-line(arbitrary-send-erc20)
+            require(usds.transferFrom(r.buffer, address(this), s.wad), "MscSettlement/transfer-failed");
+            usdsJoin.join(vow, s.wad);
+            to = vow;
+        } else {
+            // Book the payment as Vow sin, then exit the resulting internal dai as USDS to the recipient.
+            vat.suck(vow, address(this), s.wad * RAY);
+            usdsJoin.exit(r.recipient, s.wad);
+            to = r.recipient;
+        }
+        emit Exec(id, s.ilk, s.leg, s.wad, to);
+    }
+
+    // --- Internals ---
+
+    /// @dev Hash of the current route of `ilk`, used to detect route changes between approval and execution.
+    function _route(bytes32 ilk) internal view returns (bytes32) {
+        Route storage r = routes[ilk];
+        return keccak256(abi.encode(r.vault, r.buffer, r.recipient));
+    }
+}

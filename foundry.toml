@@ -1,0 +1,11 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+solc = "0.8.24"
+optimizer = false
+
+[lint]
+# Lints that conflict with the Sky/Maker conventions used here: wards/file administration without zero checks,
+# events emitted after calls into trusted Core contracts, and the `delay` timestamp comparison.
+exclude_lints = ["missing-zero-check", "missing-events-access-control", "reentrancy-events", "block-timestamp"]
