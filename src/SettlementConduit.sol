@@ -40,9 +40,8 @@ interface AllocatorVaultLike {
     function draw(uint256 wad) external;
 }
 
-/// @title MscSettlement
-/// @notice Executes approved Monthly Settlement Cycle (MSC) legs between Sky Core and a Prime outside of ordinary
-///         executive spells.
+/// @title SettlementConduit
+/// @notice Executes approved settlement legs between Sky Core and a Prime outside of ordinary executive spells.
 /// @dev A settlement is made of gross legs that are never netted against each other:
 ///      - `PrimeToCore` draws USDS from the Prime's AllocatorVault into its AllocatorBuffer, pulls it into this
 ///        contract and joins it into the Vow. The Prime's debt and Core's surplus both increase by the amount.
@@ -51,7 +50,7 @@ interface AllocatorVaultLike {
 ///      Amounts are calculated, challenged and approved off-chain. Approvers record each approved leg on-chain,
 ///      operators execute it once its delay has elapsed, and governance (wards) controls every route, limit and role.
 ///      Nothing executes while `stopped` is set or the Vat is not live.
-contract MscSettlement {
+contract SettlementConduit {
     // --- Types ---
 
     /// @notice Direction of a settlement leg.
@@ -69,8 +68,8 @@ contract MscSettlement {
     }
 
     /// @notice Fixed settlement route of a counterparty, keyed by ilk.
-    /// @dev A route with only `recipient` set describes an approved MSC recipient that is not a Prime: it can be
-    ///      paid but never drawn from.
+    /// @dev A route with only `recipient` set describes an approved settlement recipient that is not a Prime: it
+    ///      can be paid but never drawn from.
     struct Route {
         address vault; // AllocatorVault drawn from by `PrimeToCore` legs; its `ilk()` must equal the key
         address buffer; // AllocatorBuffer the vault mints into; read from the vault when it is filed
@@ -85,7 +84,7 @@ contract MscSettlement {
         uint256 wad; // Amount in USDS with 18 decimals
         uint256 eta; // Earliest timestamp at which the leg can be executed
         uint256 prior; // Id of a leg that must be `Done` before this one executes; 0 for none
-        bytes32 ref; // Off-chain reference such as the settlement cycle; unique per `(ilk, leg)`
+        bytes32 ref; // Off-chain reference such as the settlement period; unique per `(ilk, leg)`
         bytes32 route; // Route hash at approval time; execution requires the route to be unchanged
     }
 
@@ -190,7 +189,7 @@ contract MscSettlement {
     // --- Modifiers ---
 
     modifier auth() {
-        require(wards[msg.sender] == 1, "MscSettlement/not-authorized");
+        require(wards[msg.sender] == 1, "SettlementConduit/not-authorized");
         _;
     }
 
@@ -209,7 +208,7 @@ contract MscSettlement {
 
         // Let UsdsJoin move this contract's internal dai on `exit` and burn its USDS on `join`.
         vat.hope(usdsJoin_);
-        require(usds.approve(usdsJoin_, type(uint256).max), "MscSettlement/approve-failed");
+        require(usds.approve(usdsJoin_, type(uint256).max), "SettlementConduit/approve-failed");
     }
 
     // --- Administration ---
@@ -263,7 +262,7 @@ contract MscSettlement {
         if (what == "stopped") stopped = data;
         else if (what == "delay") delay = data;
         else if (what == "window") window = data;
-        else revert("MscSettlement/file-unrecognized-param");
+        else revert("SettlementConduit/file-unrecognized-param");
         emit File(what, data);
     }
 
@@ -277,7 +276,7 @@ contract MscSettlement {
         Route storage r = routes[ilk];
         if (what == "vault") {
             if (data != address(0)) {
-                require(AllocatorVaultLike(data).ilk() == ilk, "MscSettlement/ilk-mismatch");
+                require(AllocatorVaultLike(data).ilk() == ilk, "SettlementConduit/ilk-mismatch");
                 r.buffer = AllocatorVaultLike(data).buffer();
             } else {
                 r.buffer = address(0);
@@ -286,7 +285,7 @@ contract MscSettlement {
         } else if (what == "recipient") {
             r.recipient = data;
         } else {
-            revert("MscSettlement/file-unrecognized-param");
+            revert("SettlementConduit/file-unrecognized-param");
         }
         emit File(ilk, what, data);
     }
@@ -298,7 +297,7 @@ contract MscSettlement {
     function file(bytes32 ilk, bytes32 what, uint256 data) external auth {
         if (what == "capPrimeToCore") cap[ilk][Leg.PrimeToCore] = data;
         else if (what == "capCoreToPrime") cap[ilk][Leg.CoreToPrime] = data;
-        else revert("MscSettlement/file-unrecognized-param");
+        else revert("SettlementConduit/file-unrecognized-param");
         emit File(ilk, what, data);
     }
 
@@ -310,25 +309,26 @@ contract MscSettlement {
     /// @param ilk Route key of the counterparty.
     /// @param leg Direction of the leg.
     /// @param wad Amount in USDS with 18 decimals.
-    /// @param ref Off-chain reference such as the settlement cycle. Only one pending or done leg can exist per
+    /// @param ref Off-chain reference such as the settlement period. Only one pending or done leg can exist per
     ///            `(ilk, leg, ref)`, so a correction of an executed leg needs a new reference.
     /// @param prior Id of any leg that must be executed before this one, 0 for none.
     /// @return id Id of the new leg.
     function approve(bytes32 ilk, Leg leg, uint256 wad, bytes32 ref, uint256 prior) external returns (uint256 id) {
-        require(approvers[msg.sender] == 1, "MscSettlement/not-approver");
-        require(stopped == 0, "MscSettlement/stopped");
-        require(wad > 0, "MscSettlement/zero-wad");
+        require(approvers[msg.sender] == 1, "SettlementConduit/not-approver");
+        require(stopped == 0, "SettlementConduit/stopped");
+        require(wad > 0, "SettlementConduit/zero-wad");
 
         Route storage r = routes[ilk];
         require(
-            leg == Leg.PrimeToCore ? r.vault != address(0) : r.recipient != address(0), "MscSettlement/route-not-set"
+            leg == Leg.PrimeToCore ? r.vault != address(0) : r.recipient != address(0),
+            "SettlementConduit/route-not-set"
         );
         Status priorStatus = settlements[prior].status;
         require(
-            prior == 0 || priorStatus == Status.Pending || priorStatus == Status.Done, "MscSettlement/invalid-prior"
+            prior == 0 || priorStatus == Status.Pending || priorStatus == Status.Done, "SettlementConduit/invalid-prior"
         );
         bytes32 key = keccak256(abi.encode(ilk, leg, ref));
-        require(lookup[key] == 0, "MscSettlement/ref-already-used");
+        require(lookup[key] == 0, "SettlementConduit/ref-already-used");
 
         id = ++count;
         lookup[key] = id;
@@ -343,9 +343,9 @@ contract MscSettlement {
     /// @dev Available to approvers and wards, also while stopped. Legs that depend on `id` can no longer execute.
     /// @param id Id of the leg.
     function cancel(uint256 id) external {
-        require(approvers[msg.sender] == 1 || wards[msg.sender] == 1, "MscSettlement/not-authorized");
+        require(approvers[msg.sender] == 1 || wards[msg.sender] == 1, "SettlementConduit/not-authorized");
         Settlement storage s = settlements[id];
-        require(s.status == Status.Pending, "MscSettlement/not-pending");
+        require(s.status == Status.Pending, "SettlementConduit/not-pending");
         s.status = Status.Cancelled;
         delete lookup[keccak256(abi.encode(s.ilk, s.leg, s.ref))];
         emit Cancel(id);
@@ -363,19 +363,19 @@ contract MscSettlement {
     ///      - The amount fits in the remaining cap of `(ilk, leg)` for the current window.
     /// @param id Id of the leg.
     function exec(uint256 id) external {
-        require(operators[msg.sender] == 1, "MscSettlement/not-operator");
-        require(stopped == 0, "MscSettlement/stopped");
-        require(vat.live() == 1, "MscSettlement/vat-not-live");
+        require(operators[msg.sender] == 1, "SettlementConduit/not-operator");
+        require(stopped == 0, "SettlementConduit/stopped");
+        require(vat.live() == 1, "SettlementConduit/vat-not-live");
 
         Settlement storage s = settlements[id];
-        require(s.status == Status.Pending, "MscSettlement/not-pending");
-        require(block.timestamp >= s.eta, "MscSettlement/premature");
-        require(s.prior == 0 || settlements[s.prior].status == Status.Done, "MscSettlement/prior-not-done");
-        require(s.route == _route(s.ilk), "MscSettlement/route-changed");
+        require(s.status == Status.Pending, "SettlementConduit/not-pending");
+        require(block.timestamp >= s.eta, "SettlementConduit/premature");
+        require(s.prior == 0 || settlements[s.prior].status == Status.Done, "SettlementConduit/prior-not-done");
+        require(s.route == _route(s.ilk), "SettlementConduit/route-changed");
 
         uint256 epoch = window == 0 ? 0 : block.timestamp / window;
         uint256 total = spent[s.ilk][s.leg][epoch] + s.wad;
-        require(total <= cap[s.ilk][s.leg], "MscSettlement/cap-exceeded");
+        require(total <= cap[s.ilk][s.leg], "SettlementConduit/cap-exceeded");
         spent[s.ilk][s.leg][epoch] = total;
 
         s.status = Status.Done;
@@ -387,7 +387,7 @@ contract MscSettlement {
             AllocatorVaultLike(r.vault).draw(s.wad);
             // Pulling from the buffer relies on the allowance granted by its wards to this contract.
             // forge-lint: disable-next-line(arbitrary-send-erc20)
-            require(usds.transferFrom(r.buffer, address(this), s.wad), "MscSettlement/transfer-failed");
+            require(usds.transferFrom(r.buffer, address(this), s.wad), "SettlementConduit/transfer-failed");
             usdsJoin.join(vow, s.wad);
             to = vow;
         } else {

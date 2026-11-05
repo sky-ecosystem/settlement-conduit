@@ -16,7 +16,7 @@
 
 pragma solidity ^0.8.24;
 
-interface MscSettlementLike {
+interface SettlementConduitLike {
     function file(bytes32 what, uint256 data) external;
 }
 
@@ -24,17 +24,17 @@ interface AuthorityLike {
     function canCall(address src, address dst, bytes4 sig) external view returns (bool);
 }
 
-/// @title MscSettlementMom
-/// @notice Stops `MscSettlement` without waiting for the governance delay.
+/// @title SettlementConduitMom
+/// @notice Stops `SettlementConduit` without waiting for the governance delay.
 /// @dev `owner` is expected to be the PauseProxy and `authority` the Chief, so that the hat can call `stop()`
-///      directly. Restarting is a regular executive action: `MscSettlement.file("stopped", 0)`.
-contract MscSettlementMom {
+///      directly. Restarting is a regular executive action: `SettlementConduit.file("stopped", 0)`.
+contract SettlementConduitMom {
     /// @notice The owner, expected to be the PauseProxy.
     address public owner;
     /// @notice The authority consulted for callers other than the owner, expected to be the Chief.
     address public authority;
-    /// @notice The settlement module controlled by this Mom.
-    MscSettlementLike public immutable msc;
+    /// @notice The conduit controlled by this Mom.
+    SettlementConduitLike public immutable conduit;
 
     /// @notice The owner was set.
     /// @param _owner The new owner.
@@ -42,22 +42,22 @@ contract MscSettlementMom {
     /// @notice The authority was set.
     /// @param _authority The new authority.
     event SetAuthority(address indexed _authority);
-    /// @notice The settlement module was stopped.
+    /// @notice The conduit was stopped.
     event Stop();
 
     modifier onlyOwner() {
-        require(msg.sender == owner, "MscSettlementMom/only-owner");
+        require(msg.sender == owner, "SettlementConduitMom/only-owner");
         _;
     }
 
     modifier auth() {
-        require(isAuthorized(msg.sender, msg.sig), "MscSettlementMom/not-authorized");
+        require(isAuthorized(msg.sender, msg.sig), "SettlementConduitMom/not-authorized");
         _;
     }
 
-    /// @param msc_ The settlement module to control.
-    constructor(address msc_) {
-        msc = MscSettlementLike(msc_);
+    /// @param conduit_ The conduit to control.
+    constructor(address conduit_) {
+        conduit = SettlementConduitLike(conduit_);
 
         owner = msg.sender;
         emit SetOwner(msg.sender);
@@ -93,9 +93,9 @@ contract MscSettlementMom {
 
     // --- Governance action without delay ---
 
-    /// @notice Halts approvals and executions on the settlement module.
+    /// @notice Halts approvals and executions on the conduit.
     function stop() external auth {
-        msc.file("stopped", 1);
+        conduit.file("stopped", 1);
         emit Stop();
     }
 }
