@@ -163,10 +163,20 @@ contract SettlementConduitTest is Test {
         assertEq(vault_, address(vault));
         assertEq(buffer_, address(buffer));
         assertEq(recipient_, usr);
+        // The buffer follows the vault while one is set
+        vm.expectRevert("SettlementConduit/vault-set");
+        conduit.file(ILK, "buffer", usr);
         conduit.file(ILK, "vault", address(0));
         (vault_, buffer_,) = conduit.routes(ILK);
         assertEq(vault_, address(0));
         assertEq(buffer_, address(0));
+        // Without a vault the buffer is filed directly, and filing a vault again overrides it
+        conduit.file(ILK, "buffer", usr);
+        (, buffer_,) = conduit.routes(ILK);
+        assertEq(buffer_, usr);
+        conduit.file(ILK, "vault", address(vault));
+        (, buffer_,) = conduit.routes(ILK);
+        assertEq(buffer_, address(buffer));
         vm.expectRevert("SettlementConduit/ilk-mismatch");
         conduit.file("OTHER-ILK", "vault", address(vault));
         vm.expectRevert("SettlementConduit/file-unrecognized-param");
@@ -230,16 +240,6 @@ contract SettlementConduitTest is Test {
         vm.prank(approver);
         vm.expectRevert("SettlementConduit/stopped");
         conduit.approve(ILK, SettlementConduit.Leg.PrimeToCore, 1, "other", 0);
-    }
-
-    function testApproveRecipientOnlyRoute() public {
-        bytes32 key = "DEMAND-SIDE-BUFFER";
-        conduit.file(key, "recipient", makeAddr("multisig"));
-        vm.startPrank(approver);
-        conduit.approve(key, SettlementConduit.Leg.CoreToPrime, 1, REF, 0);
-        vm.expectRevert("SettlementConduit/route-not-set");
-        conduit.approve(key, SettlementConduit.Leg.PrimeToCore, 1, REF, 0);
-        vm.stopPrank();
     }
 
     // --- Cancellation ---
@@ -313,6 +313,60 @@ contract SettlementConduitTest is Test {
         assertEq(vat.debt(), wad * RAY);
         assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Done));
         assertEq(conduit.spent(ILK, SettlementConduit.Leg.CoreToPrime, block.timestamp / WINDOW), wad);
+    }
+
+    function testExecCoreToPrimeRecipientOnly() public {
+        // A SubProxy without an allocator vault, such as SkyBase or Keel, can be paid but never drawn from
+        bytes32 key = "SKYBASE";
+        address skybase = makeAddr("skybase");
+        conduit.file(key, "recipient", skybase);
+        conduit.file(key, "capCoreToPrime", CAP);
+        vm.prank(approver);
+        vm.expectRevert("SettlementConduit/route-not-set");
+        conduit.approve(key, SettlementConduit.Leg.PrimeToCore, 1, REF, 0);
+
+        // A Core-to-Prime leg stands alone: there is no Prime-to-Core leg to depend on
+        uint256 wad = 200_000 * WAD;
+        vm.prank(approver);
+        uint256 id = conduit.approve(key, SettlementConduit.Leg.CoreToPrime, wad, REF, 0);
+        _exec(id);
+        assertEq(usds.balanceOf(skybase), wad);
+        assertEq(vat.sin(vow), wad * RAY);
+        assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Done));
+    }
+
+    function testExecPrimeToCorePrimeFunded() public {
+        // A Prime that operates its vault through its own controller funds the buffer itself; nothing is drawn
+        bytes32 key = "ALLOCATOR-ALM-A";
+        AllocatorBufferMock almBuffer = new AllocatorBufferMock();
+        almBuffer.approve(address(usds), address(conduit), type(uint256).max);
+        conduit.file(key, "buffer", address(almBuffer));
+        conduit.file(key, "capPrimeToCore", CAP);
+        uint256 wad = 1_000_000 * WAD;
+        vm.prank(approver);
+        uint256 id = conduit.approve(key, SettlementConduit.Leg.PrimeToCore, wad, REF, 0);
+
+        // Until the Prime funds the buffer the leg cannot execute and stays pending
+        vm.prank(operator);
+        vm.expectRevert("Usds/insufficient-balance");
+        conduit.exec(id);
+        assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Pending));
+
+        // The Prime draws through its own controller, under its own rate limits, and leaves the amount in its buffer
+        AllocatorVaultMock almVault = new AllocatorVaultMock(address(usdsJoin), key, address(almBuffer));
+        vat.rely(address(almVault));
+        almVault.draw(wad);
+        uint256 supplyBefore = usds.totalSupply();
+        vm.expectEmit(true, true, true, true);
+        emit SettlementConduit.Exec(id, key, SettlementConduit.Leg.PrimeToCore, wad, vow);
+        _exec(id);
+
+        assertEq(usds.balanceOf(address(almBuffer)), 0);
+        assertEq(vat.dai(vow), wad * RAY); // Core surplus credited
+        assertEq(usds.totalSupply(), supplyBefore - wad); // burned on join
+        assertEq(almVault.drawn(), wad); // the Prime's own draw; the conduit drew nothing
+        assertEq(vault.drawn(), 0);
+        assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Done));
     }
 
     function testExecReverts() public {

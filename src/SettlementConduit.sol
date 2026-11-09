@@ -43,8 +43,9 @@ interface AllocatorVaultLike {
 /// @title SettlementConduit
 /// @notice Executes approved settlement legs between Sky Core and a Prime outside of ordinary executive spells.
 /// @dev A settlement is made of gross legs that are never netted against each other:
-///      - `PrimeToCore` draws USDS from the Prime's AllocatorVault into its AllocatorBuffer, pulls it into this
-///        contract and joins it into the Vow. The Prime's debt and Core's surplus both increase by the amount.
+///      - `PrimeToCore` pulls USDS from the Prime's buffer into this contract and joins it into the Vow, so that
+///        Core's surplus increases by the amount. When the route has an AllocatorVault the USDS is first drawn from
+///        it into the buffer and the Prime's debt increases as well; otherwise the Prime funds its buffer itself.
 ///      - `CoreToPrime` sucks internal dai from the Vow into this contract and exits it as USDS to the Prime's
 ///        configured recipient, normally its SubProxy. The Vow's `sin` increases by the amount.
 ///      Amounts are calculated, challenged and approved off-chain. Approvers record each approved leg on-chain,
@@ -68,11 +69,13 @@ contract SettlementConduit {
     }
 
     /// @notice Fixed settlement route of a counterparty, keyed by ilk.
-    /// @dev A route with only `recipient` set describes an approved settlement recipient that is not a Prime: it
-    ///      can be paid but never drawn from.
+    /// @dev `PrimeToCore` legs need `buffer`; `CoreToPrime` legs need `recipient`. A route with only `recipient` set
+    ///      describes an approved settlement recipient that is not a Prime, such as a SubProxy without an
+    ///      allocator vault. A route with `buffer` but no `vault` describes a Prime that funds its buffer itself,
+    ///      for example through its own ALM controller and rate limits, instead of letting this contract draw.
     struct Route {
-        address vault; // AllocatorVault drawn from by `PrimeToCore` legs; its `ilk()` must equal the key
-        address buffer; // AllocatorBuffer the vault mints into; read from the vault when it is filed
+        address vault; // AllocatorVault drawn from by `PrimeToCore` legs, if any; its `ilk()` must equal the key
+        address buffer; // Address `PrimeToCore` legs pull USDS from; the vault's AllocatorBuffer when a vault is set
         address recipient; // Only allowed destination of `CoreToPrime` legs, normally the Prime's SubProxy
     }
 
@@ -267,10 +270,11 @@ contract SettlementConduit {
     }
 
     /// @notice Sets a route address of `ilk`.
-    /// @dev Filing `"vault"` also stores the vault's buffer. Any change invalidates the pending legs of `ilk` until
-    ///      the route is restored or they are cancelled and re-approved.
+    /// @dev Filing `"vault"` also stores the vault's buffer, and `"buffer"` can only be filed while no vault is set,
+    ///      so that a drawn amount is always pulled from where the vault minted it. Any change invalidates the
+    ///      pending legs of `ilk` until the route is restored or they are cancelled and re-approved.
     /// @param ilk The route key. It must equal the vault's `ilk()` when a vault is filed.
-    /// @param what `"vault"` or `"recipient"`.
+    /// @param what `"vault"`, `"buffer"` or `"recipient"`.
     /// @param data The new address. Zero clears the route element.
     function file(bytes32 ilk, bytes32 what, address data) external auth {
         Route storage r = routes[ilk];
@@ -282,6 +286,9 @@ contract SettlementConduit {
                 r.buffer = address(0);
             }
             r.vault = data;
+        } else if (what == "buffer") {
+            require(r.vault == address(0), "SettlementConduit/vault-set");
+            r.buffer = data;
         } else if (what == "recipient") {
             r.recipient = data;
         } else {
@@ -311,7 +318,8 @@ contract SettlementConduit {
     /// @param wad Amount in USDS with 18 decimals.
     /// @param ref Off-chain reference such as the settlement period. Only one pending or done leg can exist per
     ///            `(ilk, leg, ref)`, so a correction of an executed leg needs a new reference.
-    /// @param prior Id of any leg that must be executed before this one, 0 for none.
+    /// @param prior Id of any leg that must be executed before this one, 0 for none. Prime-to-Core goes first, so a
+    ///              `CoreToPrime` leg names the `PrimeToCore` leg of the same settlement when there is one.
     /// @return id Id of the new leg.
     function approve(bytes32 ilk, Leg leg, uint256 wad, bytes32 ref, uint256 prior) external returns (uint256 id) {
         require(approvers[msg.sender] == 1, "SettlementConduit/not-approver");
@@ -320,7 +328,7 @@ contract SettlementConduit {
 
         Route storage r = routes[ilk];
         require(
-            leg == Leg.PrimeToCore ? r.vault != address(0) : r.recipient != address(0),
+            leg == Leg.PrimeToCore ? r.buffer != address(0) : r.recipient != address(0),
             "SettlementConduit/route-not-set"
         );
         Status priorStatus = settlements[prior].status;
@@ -355,7 +363,7 @@ contract SettlementConduit {
 
     /// @notice Executes a pending settlement leg.
     /// @dev The whole leg completes atomically or the call reverts and the leg stays pending, for example when
-    ///      the Prime's debt ceiling has no headroom for a `PrimeToCore` draw.
+    ///      the Prime's debt ceiling has no headroom for a `PrimeToCore` draw or its buffer is not funded yet.
     ///      Requirements:
     ///      - The caller is an operator, the contract is not stopped and the Vat is live.
     ///      - The leg is pending, its `eta` has passed and its `prior` leg, if any, is done.
@@ -383,8 +391,9 @@ contract SettlementConduit {
         Route storage r = routes[s.ilk];
         address to;
         if (s.leg == Leg.PrimeToCore) {
-            // Increase the Prime's debt and mint the USDS into its buffer, then pull it and credit the Vow.
-            AllocatorVaultLike(r.vault).draw(s.wad);
+            // With a vault, increase the Prime's debt and mint the USDS into its buffer first. Without one, the
+            // Prime has funded the buffer itself and the pull below reverts until it holds the amount.
+            if (r.vault != address(0)) AllocatorVaultLike(r.vault).draw(s.wad);
             // Pulling from the buffer relies on the allowance granted by its wards to this contract.
             // forge-lint: disable-next-line(arbitrary-send-erc20)
             require(usds.transferFrom(r.buffer, address(this), s.wad), "SettlementConduit/transfer-failed");
