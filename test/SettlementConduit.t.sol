@@ -98,6 +98,17 @@ contract SettlementConduitTest is Test {
         assertEq(usds.allowance(address(conduit), address(usdsJoin)), type(uint256).max);
     }
 
+    function testConstructorApproveFailed() public {
+        // A token that does not confirm the UsdsJoin allowance would leave the conduit unable to join
+        vm.mockCall(
+            address(usds),
+            abi.encodeWithSelector(UsdsMock.approve.selector, address(usdsJoin), type(uint256).max),
+            abi.encode(false)
+        );
+        vm.expectRevert("SettlementConduit/approve-failed");
+        new SettlementConduit(address(usdsJoin), vow);
+    }
+
     // --- Administration ---
 
     function testAuth() public {
@@ -389,6 +400,29 @@ contract SettlementConduitTest is Test {
         vm.prank(operator);
         vm.expectRevert("SettlementConduit/vat-not-live");
         conduit.exec(id);
+    }
+
+    function testExecTransferFailed() public {
+        uint256 wad = 100 * WAD;
+        uint256 id = _approve(SettlementConduit.Leg.PrimeToCore, wad, REF, 0);
+
+        // A pull the token does not confirm reverts the whole leg, draw included, and the leg stays pending
+        vm.mockCall(
+            address(usds),
+            abi.encodeWithSelector(UsdsMock.transferFrom.selector, address(buffer), address(conduit), wad),
+            abi.encode(false)
+        );
+        vm.prank(operator);
+        vm.expectRevert("SettlementConduit/transfer-failed");
+        conduit.exec(id);
+        vm.clearMockedCalls();
+        assertEq(vault.drawn(), 0);
+        assertEq(usds.balanceOf(address(buffer)), 0);
+        assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Pending));
+
+        // Once the token behaves the leg executes
+        _exec(id);
+        assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Done));
     }
 
     function testExecDelay() public {
