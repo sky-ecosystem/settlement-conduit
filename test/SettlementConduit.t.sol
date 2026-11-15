@@ -508,6 +508,20 @@ contract SettlementConduitTest is Test {
         assertEq(conduit.stopped(), 1);
     }
 
+    function testMomStopWithoutAuthority() public {
+        // Without an authority nobody but the owner can stop, not even the hat
+        mom.setAuthority(address(0));
+        vm.prank(hat);
+        vm.expectRevert("SettlementConduitMom/not-authorized");
+        mom.stop();
+        assertEq(conduit.stopped(), 0);
+
+        // The Mom itself is always authorized, as in the other Mom contracts
+        vm.prank(address(mom));
+        mom.stop();
+        assertEq(conduit.stopped(), 1);
+    }
+
     function testMomAdmin() public {
         address usr = makeAddr("usr");
         vm.prank(usr);
