@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-pragma solidity ^0.8.24;
+pragma solidity 0.8.24;
 
 /// @dev Minimal Vat: wards, delegation (`hope`/`move`), `suck` and `live`. Balances are in rad.
 contract VatMock {

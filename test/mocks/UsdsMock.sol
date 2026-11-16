@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-pragma solidity ^0.8.24;
+pragma solidity 0.8.24;
 
 /// @dev Minimal USDS: `mint` is auth'ed; `burn` and `transferFrom` follow the token's allowance rules.
 contract UsdsMock {
