@@ -19,5 +19,8 @@ docs/
 .env.*
 !.env.example
 
+# Script exports
+/script/output/**/*.json
+
 # Certora
 .certora_internal/

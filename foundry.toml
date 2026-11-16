@@ -5,6 +5,18 @@ libs = ["lib"]
 solc = "0.8.24"
 evm_version = "shanghai"
 optimizer = false
+remappings = [
+    "forge-std/=lib/forge-std/src/",
+    "dss-test/=lib/dss-test/src/",
+    "dss-interfaces/=lib/dss-test/lib/dss-interfaces/src/",
+]
+fs_permissions = [{ access = "read-write", path = "./script/output/" }]
+
+[rpc_endpoints]
+mainnet = "${ETH_RPC_URL}"
+
+[etherscan]
+mainnet = { key = "${ETHERSCAN_API_KEY}", chain = 1 }
 
 [lint]
 # Lints that conflict with the Sky/Maker conventions used here: wards/file administration without zero checks,

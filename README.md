@@ -24,6 +24,15 @@ Contracts:
 - `src/SettlementConduit.sol`: the conduit.
 - `src/SettlementConduitMom.sol`: lets the Chief hat stop the conduit without the governance delay.
 
+Deployment, under `deploy/` so that spells can import the libraries:
+
+- `SettlementConduitDeploy.sol`: deploys both contracts and hands them to the PauseProxy.
+- `SettlementConduitInit.sol`: `init` wires the conduit into Core, `initRoute` sets one counterparty's route and caps.
+  Both are meant to be called by the PauseProxy from a Core executive.
+- `SettlementConduitPrimeInit.sol`: grants the conduit draw-only access and the buffer allowance. Meant to be called by
+  the Prime's SubProxy from its own spell.
+- `SettlementConduitInstance.sol`: the two deployed addresses.
+
 ## Roles
 
 | Role | Managed with | Can |
@@ -64,6 +73,9 @@ Operators cannot pick amounts, recipients or routes. Approvers cannot change rou
 | Public evidence | `Approve`, `Exec` and `Cancel` events carry id, ilk, leg, amount, reference and destination. |
 
 ## Permissions to set up
+
+`SettlementConduitInit.init` and `initRoute` perform the Core side below and `SettlementConduitPrimeInit.init` the
+Prime side, with sanity checks on every address. Spelled out:
 
 Core, through an executive:
 
@@ -123,6 +135,27 @@ does not revoke any of the permissions above; that remains a governance action.
 forge build
 forge test
 ```
+
+`test/SettlementConduitInit.t.sol` forks mainnet and needs `ETH_RPC_URL`, from the environment or from a `.env` file
+that Foundry loads itself. It deploys with the real Core, initializes as the PauseProxy and Spark's SubProxy would,
+and runs one full settlement against the production Vat, UsdsJoin and Spark allocator vault. The unit tests in
+`test/SettlementConduit.t.sol` run against mocks and need no RPC.
+
+## Deployment
+
+Copy `.env.example` to `.env` and fill in `ETH_RPC_URL`, `FOUNDRY_ROOT_CHAINID` and, for verification,
+`ETHERSCAN_API_KEY`. Then:
+
+```shell
+forge script script/SettlementConduitDeploy.s.sol:SettlementConduitDeployScript \
+    --rpc-url mainnet --sender <deployer> --broadcast --verify <signer flags, e.g. --ledger or --account>
+```
+
+The script reads the PauseProxy, UsdsJoin and Vow from the chainlog, deploys the conduit and the Mom, relies the
+PauseProxy and denies the deployer on the conduit, and sets the PauseProxy as the Mom's owner. The addresses are
+written to `script/output/1/settlement-conduit-deploy-<timestamp>.json`. Everything else, Vat authority, the Chief
+as the Mom's authority, parameters, roles, routes, caps and chainlog keys, happens in the onboarding executive through
+`SettlementConduitInit`, and each Prime grants its side through `SettlementConduitPrimeInit`.
 
 ## Formal verification
 
