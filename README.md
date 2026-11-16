@@ -123,3 +123,18 @@ does not revoke any of the permissions above; that remains a governance action.
 forge build
 forge test
 ```
+
+## Formal verification
+
+Certora specs live in `certora/`. `SettlementConduit.spec` is verified against `certora/harness/SettlementConduitHarness.sol`,
+which only adds two view helpers for the route hash and the lookup key, and `SettlementConduitMom.spec` against the Mom
+itself. Both link the mocks in `test/mocks` for the Vat, USDS, UsdsJoin, AllocatorVault and Chief.
+
+```shell
+make certora-conduit
+make certora-mom
+make certora-conduit rule=exec_primeToCore_vault
+```
+
+Requires `certora-cli`, `solc-select install 0.8.24`, a Java runtime and `CERTORAKEY` in the environment. Appending
+`--compilation_steps_only` to the `certoraRun` call in the `Makefile` typechecks the specs locally without a key.
