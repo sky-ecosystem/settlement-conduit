@@ -63,7 +63,7 @@ Operators cannot pick amounts, recipients or routes. Approvers cannot change rou
 | --- | --- |
 | Recipient allowlist and fixed accounting route | Per-ilk `Route { vault, buffer, recipient }` set by wards. When a vault is filed, its `ilk()` must match the key and `buffer` is read from it; a `buffer` can be filed directly only without a vault. Legs reference an ilk, never an address. The Vat, Vow and UsdsJoin are immutable. |
 | Approved amounts | Recorded on-chain by approvers and executed verbatim. |
-| Cumulative caps | `cap[ilk][leg]` bounds the total executed within each `window`-long period (`block.timestamp / window`). Splitting a payment cannot bypass it. `window = 0` turns it into a lifetime cap. Caps default to 0, so nothing executes until governance sets them. |
+| Cumulative caps | `cap[ilk][leg]` bounds the total executed within each `window`-long period, aligned to multiples of `window` since the Unix epoch. Splitting a payment cannot bypass it. Periods are fixed, so up to twice the cap can execute across a period boundary; caps are sized with that in mind. `window = 0` turns it into a lifetime cap. Changing `window` does not grant a fresh cap: the counter restarts only when an execution falls in a different period than the previous one, under the window in force. Caps default to 0, so nothing executes until governance sets them. |
 | Duplicate and replay protection | A leg executes once (`Pending` to `Done`). `(ilk, leg, ref)` cannot be approved again while a leg with it is pending or done, so a correction needs a new `ref`. |
 | Ordering | `prior` dependency, enforced at execution: Prime-to-Core before Core-to-Prime when a settlement has both legs. A standalone Core-to-Prime leg has none. |
 | Review window | `delay` between approval and earliest execution. |
@@ -109,7 +109,10 @@ does not revoke any of the permissions above; that remains a governance action.
 - **Ordering.** Prime-to-Core executes before Core-to-Prime. The approver expresses it with `prior` on the
   `CoreToPrime` leg; the contract does not require `prior` on every `CoreToPrime` leg because such a leg can stand
   alone, for a recipient without an allocator vault or a Prime with nothing to collect in a period.
-- **Caps** are per ilk and per leg over fixed windows. There is no system-wide cap yet.
+- **Caps** are per ilk and per leg over fixed windows, aligned to the Unix epoch. Two full caps can execute back to
+  back across a window boundary, which is accepted: the cap bounds one period and governance sizes it accordingly.
+  A rolling limit would instead block two legitimate full settlements less than a window apart. There is no
+  system-wide cap yet.
 - **Non-Prime recipients** (Demand-side Buffer, Core Council budget in the July 2026 spell) are routes with only a
   `recipient`.
 - **Precision** is wad; there is no whole-token restriction.

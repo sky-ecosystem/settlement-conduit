@@ -29,7 +29,7 @@ methods {
     function operators(address) external returns (uint256) envfree;
     function routes(bytes32) external returns (address, address, address) envfree;
     function cap(bytes32, SettlementConduit.Leg) external returns (uint256) envfree;
-    function spent(bytes32, SettlementConduit.Leg, uint256) external returns (uint256) envfree;
+    function spent(bytes32, SettlementConduit.Leg) external returns (uint256, uint256) envfree;
     function settlements(uint256) external returns (bytes32, SettlementConduit.Leg, SettlementConduit.Status, uint256, uint256, uint256, bytes32, bytes32) envfree;
     function lookup(bytes32) external returns (uint256) envfree;
     function count() external returns (uint256) envfree;
@@ -142,7 +142,7 @@ rule entrypoints(method f) {
         f.selector == sig:operators(address).selector ||
         f.selector == sig:routes(bytes32).selector ||
         f.selector == sig:cap(bytes32,SettlementConduit.Leg).selector ||
-        f.selector == sig:spent(bytes32,SettlementConduit.Leg,uint256).selector ||
+        f.selector == sig:spent(bytes32,SettlementConduit.Leg).selector ||
         f.selector == sig:settlements(uint256).selector ||
         f.selector == sig:lookup(bytes32).selector ||
         f.selector == sig:count().selector ||
@@ -165,7 +165,6 @@ rule storage_affected(method f) {
     address anyAddr;
     bytes32 anyIlk;
     SettlementConduit.Leg anyLeg;
-    uint256 anyEpoch;
     uint256 anyId;
     bytes32 anyKey;
 
@@ -175,7 +174,8 @@ rule storage_affected(method f) {
     address vaultBefore; address bufferBefore; address recipientBefore;
     vaultBefore, bufferBefore, recipientBefore = routes(anyIlk);
     mathint capBefore = cap(anyIlk, anyLeg);
-    mathint spentBefore = spent(anyIlk, anyLeg, anyEpoch);
+    uint256 spentWadBefore; uint256 spentLastBefore;
+    spentWadBefore, spentLastBefore = spent(anyIlk, anyLeg);
     bytes32 ilkBefore; SettlementConduit.Leg legBefore; SettlementConduit.Status statusBefore;
     uint256 wadBefore; uint256 etaBefore; uint256 priorBefore; bytes32 refBefore; bytes32 routeBefore;
     ilkBefore, legBefore, statusBefore, wadBefore, etaBefore, priorBefore, refBefore, routeBefore = settlements(anyId);
@@ -194,7 +194,8 @@ rule storage_affected(method f) {
     address vaultAfter; address bufferAfter; address recipientAfter;
     vaultAfter, bufferAfter, recipientAfter = routes(anyIlk);
     mathint capAfter = cap(anyIlk, anyLeg);
-    mathint spentAfter = spent(anyIlk, anyLeg, anyEpoch);
+    uint256 spentWadAfter; uint256 spentLastAfter;
+    spentWadAfter, spentLastAfter = spent(anyIlk, anyLeg);
     bytes32 ilkAfter; SettlementConduit.Leg legAfter; SettlementConduit.Status statusAfter;
     uint256 wadAfter; uint256 etaAfter; uint256 priorAfter; bytes32 refAfter; bytes32 routeAfter;
     ilkAfter, legAfter, statusAfter, wadAfter, etaAfter, priorAfter, refAfter, routeAfter = settlements(anyId);
@@ -219,9 +220,9 @@ rule storage_affected(method f) {
     assert capAfter != capBefore =>
         f.selector == sig:file(bytes32,bytes32,uint256).selector,
         "cap[x][y] changed in an unexpected function";
-    assert spentAfter != spentBefore =>
+    assert spentWadAfter != spentWadBefore || spentLastAfter != spentLastBefore =>
         f.selector == sig:exec(uint256).selector,
-        "spent[x][y][z] changed in an unexpected function";
+        "spent[x][y] changed in an unexpected function";
     assert statusAfter != statusBefore =>
         f.selector == sig:approve(bytes32,SettlementConduit.Leg,uint256,bytes32,uint256).selector ||
         f.selector == sig:cancel(uint256).selector ||
@@ -668,12 +669,14 @@ rule exec(uint256 id) {
     require vaultAddr == 0 || vaultAddr == vault;
 
     mathint windowBefore = window();
-    mathint epoch = windowBefore == 0 ? 0 : e.block.timestamp / windowBefore;
-    mathint spentBefore = spent(ilkBefore, legBefore, require_uint256(epoch));
+    uint256 spentWadBefore; uint256 spentLastBefore;
+    spentWadBefore, spentLastBefore = spent(ilkBefore, legBefore);
+    bool newPeriod = windowBefore != 0 && e.block.timestamp / windowBefore != spentLastBefore / windowBefore;
 
-    bytes32 otherIlk; SettlementConduit.Leg otherLeg; uint256 otherEpoch;
-    require otherIlk != ilkBefore || otherLeg != legBefore || otherEpoch != epoch;
-    mathint spentOtherBefore = spent(otherIlk, otherLeg, otherEpoch);
+    bytes32 otherIlk; SettlementConduit.Leg otherLeg;
+    require otherIlk != ilkBefore || otherLeg != legBefore;
+    uint256 spentWadOtherBefore; uint256 spentLastOtherBefore;
+    spentWadOtherBefore, spentLastOtherBefore = spent(otherIlk, otherLeg);
     uint256 otherId;
     require otherId != id;
     SettlementConduit.Status otherStatusBefore = currentContract.settlements[otherId].status;
@@ -691,9 +694,15 @@ rule exec(uint256 id) {
     assert ilkAfter == ilkBefore && legAfter == legBefore && wadAfter == wadBefore && etaAfter == etaBefore &&
         priorAfter == priorBefore && refAfter == refBefore && routeAfter == routeBefore,
         "exec unexpectedly changed the rest of the leg";
-    assert spent(ilkBefore, legBefore, require_uint256(epoch)) == spentBefore + wadBefore,
-        "exec did not add the amount to the window's spent";
-    assert spent(otherIlk, otherLeg, otherEpoch) == spentOtherBefore, "exec unexpectedly changed another spent";
+    uint256 spentWadAfter; uint256 spentLastAfter;
+    spentWadAfter, spentLastAfter = spent(ilkBefore, legBefore);
+    assert spentWadAfter == (newPeriod ? 0 : spentWadBefore) + wadBefore,
+        "exec did not add the amount to the period's spent";
+    assert spentLastAfter == e.block.timestamp, "exec did not record its timestamp";
+    uint256 spentWadOtherAfter; uint256 spentLastOtherAfter;
+    spentWadOtherAfter, spentLastOtherAfter = spent(otherIlk, otherLeg);
+    assert spentWadOtherAfter == spentWadOtherBefore && spentLastOtherAfter == spentLastOtherBefore,
+        "exec unexpectedly changed another spent";
     assert currentContract.settlements[otherId].status == otherStatusBefore, "exec unexpectedly changed another leg";
     assert lookup(key) == lookupBefore, "exec unexpectedly changed the lookup key";
     assert count() == countBefore, "exec unexpectedly changed count";
@@ -841,8 +850,10 @@ rule exec_primeToCore_vault_revert(uint256 id) {
     SettlementConduit.Status priorStatus = currentContract.settlements[prior].status;
     bytes32 routeNow = routeHash(ilk);
     mathint windowBefore = window();
-    mathint epoch = windowBefore == 0 ? 0 : e.block.timestamp / windowBefore;
-    mathint spentBefore = spent(ilk, leg, require_uint256(epoch));
+    uint256 spentWadBefore; uint256 spentLastBefore;
+    spentWadBefore, spentLastBefore = spent(ilk, leg);
+    bool newPeriod = windowBefore != 0 && e.block.timestamp / windowBefore != spentLastBefore / windowBefore;
+    mathint spentBefore = newPeriod ? 0 : spentWadBefore;
     mathint capBefore = cap(ilk, leg);
     mathint rad = wad * RAY();
     mathint vaultWardsConduit = vault.wards(currentContract);
@@ -919,8 +930,10 @@ rule exec_primeToCore_buffer_revert(uint256 id) {
     SettlementConduit.Status priorStatus = currentContract.settlements[prior].status;
     bytes32 routeNow = routeHash(ilk);
     mathint windowBefore = window();
-    mathint epoch = windowBefore == 0 ? 0 : e.block.timestamp / windowBefore;
-    mathint spentBefore = spent(ilk, leg, require_uint256(epoch));
+    uint256 spentWadBefore; uint256 spentLastBefore;
+    spentWadBefore, spentLastBefore = spent(ilk, leg);
+    bool newPeriod = windowBefore != 0 && e.block.timestamp / windowBefore != spentLastBefore / windowBefore;
+    mathint spentBefore = newPeriod ? 0 : spentWadBefore;
     mathint capBefore = cap(ilk, leg);
     mathint rad = wad * RAY();
     mathint allowanceBufferConduit = usds.allowance(bufferAddr, currentContract);
@@ -973,8 +986,10 @@ rule exec_coreToPrime_revert(uint256 id) {
     SettlementConduit.Status priorStatus = currentContract.settlements[prior].status;
     bytes32 routeNow = routeHash(ilk);
     mathint windowBefore = window();
-    mathint epoch = windowBefore == 0 ? 0 : e.block.timestamp / windowBefore;
-    mathint spentBefore = spent(ilk, leg, require_uint256(epoch));
+    uint256 spentWadBefore; uint256 spentLastBefore;
+    spentWadBefore, spentLastBefore = spent(ilk, leg);
+    bool newPeriod = windowBefore != 0 && e.block.timestamp / windowBefore != spentLastBefore / windowBefore;
+    mathint spentBefore = newPeriod ? 0 : spentWadBefore;
     mathint capBefore = cap(ilk, leg);
     mathint rad = wad * RAY();
     mathint vatWardsConduit = vat.wards(currentContract);

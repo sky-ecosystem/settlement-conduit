@@ -300,7 +300,9 @@ contract SettlementConduitTest is Test {
         assertEq(vat.dai(address(conduit)), 0);
         assertEq(usds.totalSupply(), supplyBefore); // minted and burned within the leg
         assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Done));
-        assertEq(conduit.spent(ILK, SettlementConduit.Leg.PrimeToCore, block.timestamp / WINDOW), wad);
+        (uint256 spentWad, uint256 spentLast) = conduit.spent(ILK, SettlementConduit.Leg.PrimeToCore);
+        assertEq(spentWad, wad);
+        assertEq(spentLast, block.timestamp);
 
         // Replay
         vm.prank(operator);
@@ -323,7 +325,9 @@ contract SettlementConduitTest is Test {
         assertEq(vat.vice(), wad * RAY);
         assertEq(vat.debt(), wad * RAY);
         assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Done));
-        assertEq(conduit.spent(ILK, SettlementConduit.Leg.CoreToPrime, block.timestamp / WINDOW), wad);
+        (uint256 spentWad, uint256 spentLast) = conduit.spent(ILK, SettlementConduit.Leg.CoreToPrime);
+        assertEq(spentWad, wad);
+        assertEq(spentLast, block.timestamp);
     }
 
     function testExecCoreToPrimeRecipientOnly() public {
@@ -481,6 +485,56 @@ contract SettlementConduitTest is Test {
         vm.prank(operator);
         vm.expectRevert("SettlementConduit/cap-exceeded");
         conduit.exec(b);
+        // Moving to periodic caps: the lifetime count belongs to an earlier period, so the counter restarts
+        conduit.file("window", WINDOW);
+        _exec(b);
+    }
+
+    function testExecCapWindowChangeKeepsSpent() public {
+        uint256 a = _approve(SettlementConduit.Leg.CoreToPrime, CAP, "a", 0);
+        uint256 b = _approve(SettlementConduit.Leg.CoreToPrime, 1, "b", 0);
+        _exec(a);
+
+        // Filing a new window does not grant a fresh cap by itself
+        conduit.file("window", WINDOW * 2);
+        vm.prank(operator);
+        vm.expectRevert("SettlementConduit/cap-exceeded");
+        conduit.exec(b);
+        conduit.file("window", WINDOW / 2);
+        vm.prank(operator);
+        vm.expectRevert("SettlementConduit/cap-exceeded");
+        conduit.exec(b);
+        conduit.file("window", 0);
+        vm.prank(operator);
+        vm.expectRevert("SettlementConduit/cap-exceeded");
+        conduit.exec(b);
+
+        // A longer window extends the running period past the old boundary
+        conduit.file("window", WINDOW * 2);
+        vm.warp((block.timestamp / WINDOW + 1) * WINDOW);
+        vm.prank(operator);
+        vm.expectRevert("SettlementConduit/cap-exceeded");
+        conduit.exec(b);
+        // until its own boundary
+        vm.warp((block.timestamp / (WINDOW * 2) + 1) * (WINDOW * 2));
+        _exec(b);
+    }
+
+    function testExecCapWindowShortened() public {
+        uint256 a = _approve(SettlementConduit.Leg.CoreToPrime, CAP, "a", 0);
+        uint256 b = _approve(SettlementConduit.Leg.CoreToPrime, 1, "b", 0);
+        _exec(a);
+        uint256 last = block.timestamp;
+
+        // Same period under the shorter window: the counter stands
+        conduit.file("window", 7 days);
+        vm.warp((last / 7 days + 1) * 7 days - 1);
+        vm.prank(operator);
+        vm.expectRevert("SettlementConduit/cap-exceeded");
+        conduit.exec(b);
+        // Next period under the shorter window: the counter restarts, as the new length means
+        vm.warp(block.timestamp + 1);
+        _exec(b);
     }
 
     // --- Mom ---

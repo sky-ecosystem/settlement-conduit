@@ -79,6 +79,17 @@ contract SettlementConduit {
         address recipient; // Only allowed destination of `CoreToPrime` legs, normally the Prime's SubProxy
     }
 
+    /// @notice Amount executed per ilk and leg in the current cap period.
+    /// @dev A period is one `window`-long span aligned to multiples of `window` since the Unix epoch. The counter
+    ///      restarts when an execution falls in a different period than the previous one, under the window in
+    ///      force at that time. Filing a new `window` therefore never grants a fresh cap by itself: a longer window
+    ///      extends the running period, and a shorter one ends it only if the previous execution already falls in
+    ///      an earlier period of the new length.
+    struct Spent {
+        uint256 wad; // Amount in USDS with 18 decimals executed in the current period
+        uint256 last; // Timestamp of the last execution, which fixes the current period
+    }
+
     /// @notice An approved settlement leg.
     struct Settlement {
         bytes32 ilk; // Route key
@@ -101,10 +112,11 @@ contract SettlementConduit {
     mapping(address => uint256) public operators;
     /// @notice Settlement routes keyed by ilk.
     mapping(bytes32 => Route) public routes;
-    /// @notice Max amount per ilk and leg that can be executed within one window. Defaults to 0: nothing executes.
+    /// @notice Max amount per ilk and leg that can be executed within one cap period. Defaults to 0: nothing
+    ///         executes. Periods are fixed, so up to twice this amount can execute across a period boundary.
     mapping(bytes32 => mapping(Leg => uint256)) public cap;
-    /// @notice Amount per ilk and leg already executed within a window, keyed by window index.
-    mapping(bytes32 => mapping(Leg => mapping(uint256 => uint256))) public spent;
+    /// @notice Amount per ilk and leg already executed in the current cap period, and when it was last executed.
+    mapping(bytes32 => mapping(Leg => Spent)) public spent;
     /// @notice Settlement legs keyed by id. Ids start at 1.
     mapping(uint256 => Settlement) public settlements;
     /// @notice Id of the pending or done leg registered under `keccak256(abi.encode(ilk, leg, ref))`, 0 if none.
@@ -115,7 +127,8 @@ contract SettlementConduit {
     uint256 public stopped;
     /// @notice Seconds that must elapse between the approval and the execution of a leg.
     uint256 public delay;
-    /// @notice Length in seconds of a cap window, counted from the Unix epoch. 0 means caps never reset.
+    /// @notice Length in seconds of a cap period, aligned to multiples of it since the Unix epoch. 0 means caps
+    ///         never reset. See `Spent` for the effect of a change on running periods.
     uint256 public window;
 
     // --- Constants ---
@@ -259,6 +272,7 @@ contract SettlementConduit {
     }
 
     /// @notice Sets a global parameter.
+    /// @dev Filing `"window"` does not reset any cap counter; see `Spent` for how running periods are affected.
     /// @param what `"stopped"` (non-zero halts approvals and executions), `"delay"` or `"window"`.
     /// @param data The new value.
     function file(bytes32 what, uint256 data) external auth {
@@ -299,7 +313,8 @@ contract SettlementConduit {
 
     /// @notice Sets a limit of `ilk`.
     /// @param ilk The route key.
-    /// @param what `"capPrimeToCore"` or `"capCoreToPrime"`: max amount of that leg executable within one window.
+    /// @param what `"capPrimeToCore"` or `"capCoreToPrime"`: max amount of that leg executable within one cap
+    ///             period.
     /// @param data The new value in USDS with 18 decimals.
     function file(bytes32 ilk, bytes32 what, uint256 data) external auth {
         if (what == "capPrimeToCore") cap[ilk][Leg.PrimeToCore] = data;
@@ -368,7 +383,7 @@ contract SettlementConduit {
     ///      - The caller is an operator, the contract is not stopped and the Vat is live.
     ///      - The leg is pending, its `eta` has passed and its `prior` leg, if any, is done.
     ///      - The route of its `ilk` is unchanged since approval.
-    ///      - The amount fits in the remaining cap of `(ilk, leg)` for the current window.
+    ///      - The amount fits in the remaining cap of `(ilk, leg)` for the current cap period.
     /// @param id Id of the leg.
     function exec(uint256 id) external {
         require(operators[msg.sender] == 1, "SettlementConduit/not-operator");
@@ -381,10 +396,13 @@ contract SettlementConduit {
         require(s.prior == 0 || settlements[s.prior].status == Status.Done, "SettlementConduit/prior-not-done");
         require(s.route == _route(s.ilk), "SettlementConduit/route-changed");
 
-        uint256 epoch = window == 0 ? 0 : block.timestamp / window;
-        uint256 total = spent[s.ilk][s.leg][epoch] + s.wad;
+        Spent storage p = spent[s.ilk][s.leg];
+        // A new cap period starts when this execution falls in a different window than the previous one.
+        if (window != 0 && block.timestamp / window != p.last / window) p.wad = 0;
+        uint256 total = p.wad + s.wad;
         require(total <= cap[s.ilk][s.leg], "SettlementConduit/cap-exceeded");
-        spent[s.ilk][s.leg][epoch] = total;
+        p.wad = total;
+        p.last = block.timestamp;
 
         s.status = Status.Done;
 
