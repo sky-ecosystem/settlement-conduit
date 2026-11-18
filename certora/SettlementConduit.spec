@@ -99,6 +99,9 @@ invariant lookupPointsToLeg(uint256 id)
             currentContract.settlements[id].ref
         )) == id
     {
+        preserved {
+            requireInvariant zeroIdUnused();
+        }
         preserved cancel(uint256 other) with (env e) {
             requireInvariant lookupPointsToLeg(other);
         }
@@ -644,7 +647,11 @@ rule cancel_revert(uint256 id) {
 
     mathint approversSender = approvers(e.msg.sender);
     mathint wardsSender = wards(e.msg.sender);
-    SettlementConduit.Status statusBefore = currentContract.settlements[id].status;
+    // Read through the getter, which rules out storage holding an out-of-range enum that the contract's own read
+    // would panic on
+    bytes32 ilk; SettlementConduit.Leg leg; SettlementConduit.Status statusBefore;
+    uint256 wad; uint256 eta; uint256 prior; bytes32 ref; bytes32 route;
+    ilk, leg, statusBefore, wad, eta, prior, ref, route = settlements(id);
 
     cancel@withrevert(e, id);
 
@@ -942,6 +949,7 @@ rule exec_primeToCore_buffer_revert(uint256 id) {
     mathint daiJoinBefore = vat.dai(usdsJoin);
     mathint daiVowBefore = vat.dai(vowAddr);
     mathint allowanceConduitJoin = usds.allowance(currentContract, usdsJoin);
+    mathint supplyBefore = usds.totalSupply();
 
     exec@withrevert(e, id);
 
@@ -961,11 +969,12 @@ rule exec_primeToCore_buffer_revert(uint256 id) {
     bool revert14 = daiJoinBefore < rad;
     bool revert15 = daiVowBefore + rad > max_uint256;
     bool revert16 = allowanceConduitJoin != max_uint256 && allowanceConduitJoin < wad;
+    bool revert17 = supplyBefore < wad;
 
     assert lastReverted <=> revert1 || revert2 || revert3 || revert4 || revert5 ||
                             revert6 || revert7 || revert8 || revert9 || revert10 ||
                             revert11 || revert12 || revert13 || revert14 || revert15 ||
-                            revert16, "exec revert rules failed";
+                            revert16 || revert17, "exec revert rules failed";
 }
 
 rule exec_coreToPrime_revert(uint256 id) {
