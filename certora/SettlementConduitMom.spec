@@ -115,6 +115,46 @@ rule stop() {
     assert conduit.stopped() == 1, "stop did not stop the conduit";
 }
 
+// The Mom is a ward of the conduit, so check that its one action touches nothing but `stopped`
+rule stop_boundaries() {
+    env e;
+
+    address anyAddr;
+    bytes32 anyIlk;
+    SettlementConduit.Path anyPath;
+    SettlementConduit.Leg anyLeg;
+    uint256 anyId;
+    bytes32 anyRef;
+
+    mathint wardsBefore = conduit.wards[anyAddr];
+    mathint approversBefore = conduit.approvers[anyAddr];
+    mathint operatorsBefore = conduit.operators[anyAddr];
+    address routeBefore = conduit.routes[anyIlk][anyPath];
+    mathint capBefore = conduit.cap[anyIlk][anyLeg];
+    mathint spentWadBefore = conduit.spent[anyIlk][anyLeg].wad;
+    mathint spentLastBefore = conduit.spent[anyIlk][anyLeg].last;
+    SettlementConduit.Status statusBefore = conduit.settlements[anyId].status;
+    mathint lookupBefore = conduit.lookup[anyIlk][anyLeg][anyRef];
+    mathint countBefore = conduit.count;
+    mathint delayBefore = conduit.delay;
+    mathint windowBefore = conduit.window;
+
+    stop(e);
+
+    assert conduit.wards[anyAddr] == wardsBefore, "stop changed wards";
+    assert conduit.approvers[anyAddr] == approversBefore, "stop changed approvers";
+    assert conduit.operators[anyAddr] == operatorsBefore, "stop changed operators";
+    assert conduit.routes[anyIlk][anyPath] == routeBefore, "stop changed routes";
+    assert conduit.cap[anyIlk][anyLeg] == capBefore, "stop changed cap";
+    assert conduit.spent[anyIlk][anyLeg].wad == spentWadBefore && conduit.spent[anyIlk][anyLeg].last == spentLastBefore,
+        "stop changed spent";
+    assert conduit.settlements[anyId].status == statusBefore, "stop changed a settlement";
+    assert conduit.lookup[anyIlk][anyLeg][anyRef] == lookupBefore, "stop changed lookup";
+    assert conduit.count == countBefore, "stop changed count";
+    assert conduit.delay == delayBefore, "stop changed delay";
+    assert conduit.window == windowBefore, "stop changed window";
+}
+
 rule stop_revert() {
     env e;
 

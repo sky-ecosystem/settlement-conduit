@@ -59,15 +59,17 @@ struct SettlementConduitConfig {
     address[] operators; // Addresses allowed to execute legs
 }
 
-/// @notice One settlement route and its caps, set by an executive per counterparty.
-/// @dev Exactly one shape applies: a vault (buffer read from it), a Prime-funded buffer without a vault, or neither
-///      for a recipient that is only ever paid. `recipient` can be combined with any of them.
+/// @notice The execution paths of one counterparty and its caps, set by an executive.
+/// @dev Any combination with at least one address. `vault` enables the `Draw` path, `buffer` the `Pull` path and
+///      `recipient` the `Send` path; a zero address disables the path. `vault` and `buffer` can both be set so that
+///      the approver chooses between a draw and a pre-funded collection; both share the `PrimeToCore` cap and
+///      reference namespace. For a vault, `buffer` is normally the vault's own buffer, which `Draw` uses regardless.
 struct SettlementConduitRouteConfig {
-    bytes32 ilk; // Route key: the allocator ilk, or a label for a counterparty without a vault
+    bytes32 ilk; // Route key: the allocator ilk, or a label for a counterparty without one
     address vault; // AllocatorVault the conduit draws from, or zero
-    address buffer; // Prime-funded buffer the conduit pulls from when there is no vault, or zero
+    address buffer; // Pre-funded AllocatorBuffer the conduit pulls from, or zero
     address recipient; // Destination of Core-to-Prime legs, or zero
-    uint256 capPrimeToCore; // Max Prime-to-Core amount per window, 18 decimals
+    uint256 capPrimeToCore; // Max Prime-to-Core amount per window across `Draw` and `Pull`, 18 decimals
     uint256 capCoreToPrime; // Max Core-to-Prime amount per window, 18 decimals
 }
 
@@ -108,9 +110,11 @@ library SettlementConduitInit {
         dss.chainlog.setAddress(cfg.momKey, inst.mom);
     }
 
-    /// @notice Sets or replaces the route of one counterparty together with its caps.
-    /// @dev A vault route is checked against the Vat and the AllocatorRegistry so that a typo in `ilk` or a stale
-    ///      vault address fails the executive instead of silently filing an unusable route.
+    /// @notice Sets or replaces the execution paths of one counterparty together with its caps.
+    /// @dev A vault is checked against the Vat and the AllocatorRegistry so that a typo in `ilk` or a stale vault
+    ///      address fails the executive instead of silently filing an unusable path. A pre-funded buffer must be the
+    ///      one the AllocatorRegistry holds for `ilk`: collecting from any other address is not supported here.
+    ///      Paths left at zero are cleared, so this call fully describes the counterparty's configuration.
     function initRoute(
         DssInstance memory dss,
         SettlementConduitInstance memory inst,
@@ -122,23 +126,24 @@ library SettlementConduitInit {
             "SettlementConduitInit/empty-route"
         );
 
-        if (cfg.vault != address(0)) {
-            require(cfg.buffer == address(0), "SettlementConduitInit/buffer-with-vault");
-            require(AllocatorVaultLike(cfg.vault).ilk() == cfg.ilk, "SettlementConduitInit/ilk-mismatch");
-            (, uint256 rate,,,) = dss.vat.ilks(cfg.ilk);
-            require(rate > 0, "SettlementConduitInit/ilk-not-init");
-            address registry = dss.chainlog.getAddress("ALLOCATOR_REGISTRY");
-            require(
-                AllocatorRegistryLike(registry).buffers(cfg.ilk) == AllocatorVaultLike(cfg.vault).buffer(),
-                "SettlementConduitInit/buffer-not-registered"
-            );
-            conduit.file(cfg.ilk, "vault", cfg.vault);
-        } else {
-            // Clearing the vault also clears the buffer it had set, so a Prime-funded buffer can be filed next
-            conduit.file(cfg.ilk, "vault", address(0));
-            conduit.file(cfg.ilk, "buffer", cfg.buffer);
+        if (cfg.vault != address(0) || cfg.buffer != address(0)) {
+            address registered = AllocatorRegistryLike(dss.chainlog.getAddress("ALLOCATOR_REGISTRY")).buffers(cfg.ilk);
+            if (cfg.vault != address(0)) {
+                require(AllocatorVaultLike(cfg.vault).ilk() == cfg.ilk, "SettlementConduitInit/ilk-mismatch");
+                (, uint256 rate,,,) = dss.vat.ilks(cfg.ilk);
+                require(rate > 0, "SettlementConduitInit/ilk-not-init");
+                require(
+                    AllocatorVaultLike(cfg.vault).buffer() == registered, "SettlementConduitInit/buffer-not-registered"
+                );
+            }
+            if (cfg.buffer != address(0)) {
+                require(cfg.buffer == registered, "SettlementConduitInit/buffer-not-registered");
+            }
         }
-        conduit.file(cfg.ilk, "recipient", cfg.recipient);
+
+        conduit.file(cfg.ilk, "draw", cfg.vault);
+        conduit.file(cfg.ilk, "pull", cfg.buffer);
+        conduit.file(cfg.ilk, "send", cfg.recipient);
         conduit.file(cfg.ilk, "capPrimeToCore", cfg.capPrimeToCore);
         conduit.file(cfg.ilk, "capCoreToPrime", cfg.capCoreToPrime);
     }

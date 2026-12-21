@@ -42,12 +42,16 @@ interface AllocatorVaultLike {
 
 /// @title SettlementConduit
 /// @notice Executes approved settlement legs between Sky Core and a Prime outside of ordinary executive spells.
-/// @dev A settlement is made of gross legs that are never netted against each other:
-///      - `PrimeToCore` pulls USDS from the Prime's buffer into this contract and joins it into the Vow, so that
-///        Core's surplus increases by the amount. When the route has an AllocatorVault the USDS is first drawn from
-///        it into the buffer and the Prime's debt increases as well; otherwise the Prime funds its buffer itself.
-///      - `CoreToPrime` sucks internal dai from the Vow into this contract and exits it as USDS to the Prime's
-///        configured recipient, normally its SubProxy. The Vow's `sin` increases by the amount.
+/// @dev A settlement is made of gross legs that are never netted against each other. Each leg runs through one of
+///      three execution paths, configured per ilk by governance and selected by the approver:
+///      - `Draw`, a `PrimeToCore` leg: draws USDS from the Prime's AllocatorVault into the vault's buffer, pulls it
+///        into this contract and joins it into the Vow. Core's surplus and the Prime's debt both increase.
+///      - `Pull`, a `PrimeToCore` leg: pulls USDS the Prime has already placed in a pre-funded buffer and joins it
+///        into the Vow. Core's surplus increases; no debt changes.
+///      - `Send`, a `CoreToPrime` leg: sucks internal dai from the Vow into this contract and exits it as USDS to
+///        the configured recipient, normally the Prime's SubProxy. The Vow's `sin` increases.
+///      Caps and replay protection are shared by the paths of one direction, so a Prime with both `Draw` and `Pull`
+///      configured has one `PrimeToCore` cap and one reference namespace.
 ///      Amounts are calculated, challenged and approved off-chain. Approvers record each approved leg on-chain,
 ///      operators execute it once its delay has elapsed, and governance (wards) controls every route, limit and role.
 ///      Nothing executes while `stopped` is set or the Vat is not live.
@@ -56,35 +60,34 @@ contract SettlementConduit {
 
     /// @notice Direction of a settlement leg.
     enum Leg {
-        PrimeToCore, // The Prime pays Core: a vault draw joined into the Vow
+        PrimeToCore, // The Prime pays Core: USDS joined into the Vow
         CoreToPrime // Core pays the Prime: a Vow suck exited to the recipient
+    }
+
+    /// @notice Execution path of a settlement leg. `Draw` and `Pull` are `PrimeToCore` legs, `Send` is `CoreToPrime`.
+    enum Path {
+        Draw, // Draw from an AllocatorVault into its buffer, then pull from that buffer
+        Pull, // Pull from a pre-funded buffer
+        Send // Send to a recipient
     }
 
     /// @notice Lifecycle state of a settlement leg.
     enum Status {
         None, // Never approved
         Pending, // Approved and waiting for execution
-        Done, // Executed
-        Cancelled // Cancelled before execution
-    }
-
-    /// @notice Fixed settlement route of a counterparty, keyed by ilk.
-    /// @dev `PrimeToCore` legs need `buffer`; `CoreToPrime` legs need `recipient`. A route with only `recipient` set
-    ///      describes an approved settlement recipient that is not a Prime, such as a SubProxy without an
-    ///      allocator vault. A route with `buffer` but no `vault` describes a Prime that funds its buffer itself,
-    ///      for example through its own ALM controller and rate limits, instead of letting this contract draw.
-    struct Route {
-        address vault; // AllocatorVault drawn from by `PrimeToCore` legs, if any; its `ilk()` must equal the key
-        address buffer; // Address `PrimeToCore` legs pull USDS from; the vault's AllocatorBuffer when a vault is set
-        address recipient; // Only allowed destination of `CoreToPrime` legs, normally the Prime's SubProxy
+        Done, // Executed by this contract
+        Cancelled, // Cancelled before execution; its reference is free again
+        Closed // Settled outside this contract, as recorded by governance; its reference stays consumed
     }
 
     /// @notice Amount executed per ilk and leg in the current cap period.
     /// @dev A period is one `window`-long span aligned to multiples of `window` since the Unix epoch. The counter
     ///      restarts when an execution falls in a different period than the previous one, under the window in
-    ///      force at that time. Filing a new `window` therefore never grants a fresh cap by itself: a longer window
-    ///      extends the running period, and a shorter one ends it only if the previous execution already falls in
-    ///      an earlier period of the new length.
+    ///      force at that time, so filing a new `window` never grants a fresh cap by itself. Two effects of a
+    ///      change are accepted, as both stay within the caps that were in force: a longer window counts only the
+    ///      running period's spend and not that of earlier periods it now covers, and a new window that is not a
+    ///      multiple of the previous one can move the next restart earlier. Governance files a new window at a
+    ///      boundary of the new length and together with the cap that goes with it.
     struct Spent {
         uint256 wad; // Amount in USDS with 18 decimals executed in the current period
         uint256 last; // Timestamp of the last execution, which fixes the current period
@@ -93,13 +96,13 @@ contract SettlementConduit {
     /// @notice An approved settlement leg.
     struct Settlement {
         bytes32 ilk; // Route key
-        Leg leg; // Direction
+        Path path; // Execution path; it fixes the direction
         Status status; // Lifecycle state
         uint256 wad; // Amount in USDS with 18 decimals
         uint256 eta; // Earliest timestamp at which the leg can be executed
-        uint256 prior; // Id of a leg that must be `Done` before this one executes; 0 for none
+        uint256 prior; // Id of a leg that must be `Done` or `Closed` before this one executes; 0 for none
         bytes32 ref; // Off-chain reference such as the settlement period; unique per `(ilk, leg)`
-        bytes32 route; // Route hash at approval time; execution requires the route to be unchanged
+        address target; // Address of the path at approval time; execution requires it to be unchanged
     }
 
     // --- Storage ---
@@ -110,8 +113,9 @@ contract SettlementConduit {
     mapping(address => uint256) public approvers;
     /// @notice Addresses allowed to execute approved settlement legs.
     mapping(address => uint256) public operators;
-    /// @notice Settlement routes keyed by ilk.
-    mapping(bytes32 => Route) public routes;
+    /// @notice Address of each execution path per ilk: the AllocatorVault of `Draw`, the buffer of `Pull` and the
+    ///         recipient of `Send`. Zero disables the path.
+    mapping(bytes32 => mapping(Path => address)) public routes;
     /// @notice Max amount per ilk and leg that can be executed within one cap period. Defaults to 0: nothing
     ///         executes. Periods are fixed, so up to twice this amount can execute across a period boundary.
     mapping(bytes32 => mapping(Leg => uint256)) public cap;
@@ -119,11 +123,11 @@ contract SettlementConduit {
     mapping(bytes32 => mapping(Leg => Spent)) public spent;
     /// @notice Settlement legs keyed by id. Ids start at 1.
     mapping(uint256 => Settlement) public settlements;
-    /// @notice Id of the pending or done leg registered under `keccak256(abi.encode(ilk, leg, ref))`, 0 if none.
-    mapping(bytes32 => uint256) public lookup;
+    /// @notice Id of the pending, done or closed leg registered under `(ilk, leg, ref)`, 0 if none.
+    mapping(bytes32 => mapping(Leg => mapping(bytes32 => uint256))) public lookup;
     /// @notice Last assigned settlement id.
     uint256 public count;
-    /// @notice Halts approvals and executions when non-zero. Cancellations stay available.
+    /// @notice Halts approvals and executions when non-zero. Cancellations and closures stay available.
     uint256 public stopped;
     /// @notice Seconds that must elapse between the approval and the execution of a leg.
     uint256 public delay;
@@ -170,9 +174,9 @@ contract SettlementConduit {
     /// @param what The parameter name.
     /// @param data The new value.
     event File(bytes32 indexed what, uint256 data);
-    /// @notice A route address of `ilk` was set.
+    /// @notice An execution path of `ilk` was set.
     /// @param ilk The route key.
-    /// @param what The route element name.
+    /// @param what The path name.
     /// @param data The new address.
     event File(bytes32 indexed ilk, bytes32 indexed what, address data);
     /// @notice A limit of `ilk` was set.
@@ -183,24 +187,27 @@ contract SettlementConduit {
     /// @notice A settlement leg was approved.
     /// @param id Id of the leg.
     /// @param ilk Route key.
-    /// @param leg Direction.
+    /// @param path Execution path.
     /// @param wad Amount in USDS with 18 decimals.
     /// @param eta Earliest execution timestamp.
-    /// @param prior Id of the leg that must execute first, 0 for none.
+    /// @param prior Id of the leg that must settle first, 0 for none.
     /// @param ref Off-chain reference.
     event Approve(
-        uint256 indexed id, bytes32 indexed ilk, Leg indexed leg, uint256 wad, uint256 eta, uint256 prior, bytes32 ref
+        uint256 indexed id, bytes32 indexed ilk, Path indexed path, uint256 wad, uint256 eta, uint256 prior, bytes32 ref
     );
     /// @notice A pending settlement leg was cancelled.
     /// @param id Id of the leg.
     event Cancel(uint256 indexed id);
+    /// @notice A pending settlement leg was recorded as settled outside this contract.
+    /// @param id Id of the leg.
+    event Close(uint256 indexed id);
     /// @notice A settlement leg was executed.
     /// @param id Id of the leg.
     /// @param ilk Route key.
-    /// @param leg Direction.
+    /// @param path Execution path.
     /// @param wad Amount in USDS with 18 decimals.
-    /// @param to Where the value went: the Vow for `PrimeToCore`, the recipient for `CoreToPrime`.
-    event Exec(uint256 indexed id, bytes32 indexed ilk, Leg indexed leg, uint256 wad, address to);
+    /// @param to Where the value went: the Vow for `PrimeToCore` legs, the recipient for `CoreToPrime` legs.
+    event Exec(uint256 indexed id, bytes32 indexed ilk, Path indexed path, uint256 wad, address to);
 
     // --- Modifiers ---
 
@@ -283,28 +290,20 @@ contract SettlementConduit {
         emit File(what, data);
     }
 
-    /// @notice Sets a route address of `ilk`.
-    /// @dev Filing `"vault"` also stores the vault's buffer, and `"buffer"` can only be filed while no vault is set,
-    ///      so that a drawn amount is always pulled from where the vault minted it. Any change invalidates the
-    ///      pending legs of `ilk` until the route is restored or they are cancelled and re-approved.
-    /// @param ilk The route key. It must equal the vault's `ilk()` when a vault is filed.
-    /// @param what `"vault"`, `"buffer"` or `"recipient"`.
-    /// @param data The new address. Zero clears the route element.
+    /// @notice Sets the address of an execution path of `ilk`.
+    /// @dev Changing a path invalidates the pending legs approved on it until it is restored or they are cancelled
+    ///      and re-approved. The other paths of the ilk and their pending legs are unaffected.
+    /// @param ilk The route key. It must equal the vault's `ilk()` when a `"draw"` vault is filed.
+    /// @param what `"draw"` (an AllocatorVault), `"pull"` (a pre-funded buffer) or `"send"` (a recipient).
+    /// @param data The new address. Zero disables the path.
     function file(bytes32 ilk, bytes32 what, address data) external auth {
-        Route storage r = routes[ilk];
-        if (what == "vault") {
-            if (data != address(0)) {
-                require(AllocatorVaultLike(data).ilk() == ilk, "SettlementConduit/ilk-mismatch");
-                r.buffer = AllocatorVaultLike(data).buffer();
-            } else {
-                r.buffer = address(0);
-            }
-            r.vault = data;
-        } else if (what == "buffer") {
-            require(r.vault == address(0), "SettlementConduit/vault-set");
-            r.buffer = data;
-        } else if (what == "recipient") {
-            r.recipient = data;
+        if (what == "draw") {
+            if (data != address(0)) require(AllocatorVaultLike(data).ilk() == ilk, "SettlementConduit/ilk-mismatch");
+            routes[ilk][Path.Draw] = data;
+        } else if (what == "pull") {
+            routes[ilk][Path.Pull] = data;
+        } else if (what == "send") {
+            routes[ilk][Path.Send] = data;
         } else {
             revert("SettlementConduit/file-unrecognized-param");
         }
@@ -314,7 +313,7 @@ contract SettlementConduit {
     /// @notice Sets a limit of `ilk`.
     /// @param ilk The route key.
     /// @param what `"capPrimeToCore"` or `"capCoreToPrime"`: max amount of that leg executable within one cap
-    ///             period.
+    ///             period, whichever path it runs through.
     /// @param data The new value in USDS with 18 decimals.
     function file(bytes32 ilk, bytes32 what, uint256 data) external auth {
         if (what == "capPrimeToCore") cap[ilk][Leg.PrimeToCore] = data;
@@ -326,63 +325,73 @@ contract SettlementConduit {
     // --- Settlement approval ---
 
     /// @notice Records an approved settlement leg so that an operator can execute it once `delay` has elapsed.
-    /// @dev The leg is bound to the current route of `ilk` and executes against it verbatim. Approvers are trusted
-    ///      to submit the amounts approved off-chain; caps bound the damage of a wrong submission.
+    /// @dev The leg is bound to the current address of its path and executes against it verbatim. Approvers are
+    ///      trusted to submit the amounts approved off-chain; caps bound the damage of a wrong submission.
     /// @param ilk Route key of the counterparty.
-    /// @param leg Direction of the leg.
+    /// @param path Execution path, which must be configured for `ilk`. It fixes the direction of the leg.
     /// @param wad Amount in USDS with 18 decimals.
-    /// @param ref Off-chain reference such as the settlement period. Only one pending or done leg can exist per
-    ///            `(ilk, leg, ref)`, so a correction of an executed leg needs a new reference.
-    /// @param prior Id of any leg that must be executed before this one, 0 for none. Prime-to-Core goes first, so a
-    ///              `CoreToPrime` leg names the `PrimeToCore` leg of the same settlement when there is one.
+    /// @param ref Off-chain reference such as the settlement period. Only one pending, done or closed leg can exist
+    ///            per `(ilk, leg, ref)` across both `PrimeToCore` paths, so a correction of a settled leg needs a
+    ///            new reference.
+    /// @param prior Id of any leg that must be settled before this one, 0 for none. The approver sets the
+    ///              dependency: Prime-to-Core goes first, so a `Send` leg names the `Draw` or `Pull` leg of the
+    ///              same settlement when there is one.
     /// @return id Id of the new leg.
-    function approve(bytes32 ilk, Leg leg, uint256 wad, bytes32 ref, uint256 prior) external returns (uint256 id) {
+    function approve(bytes32 ilk, Path path, uint256 wad, bytes32 ref, uint256 prior) external returns (uint256 id) {
         require(approvers[msg.sender] == 1, "SettlementConduit/not-approver");
         require(stopped == 0, "SettlementConduit/stopped");
         require(wad > 0, "SettlementConduit/zero-wad");
 
-        Route storage r = routes[ilk];
-        require(
-            leg == Leg.PrimeToCore ? r.buffer != address(0) : r.recipient != address(0),
-            "SettlementConduit/route-not-set"
-        );
+        address target = routes[ilk][path];
+        require(target != address(0), "SettlementConduit/route-not-set");
         Status priorStatus = settlements[prior].status;
-        require(
-            prior == 0 || priorStatus == Status.Pending || priorStatus == Status.Done, "SettlementConduit/invalid-prior"
-        );
-        bytes32 key = keccak256(abi.encode(ilk, leg, ref));
-        require(lookup[key] == 0, "SettlementConduit/ref-already-used");
+        require(prior == 0 || priorStatus == Status.Pending || _settled(priorStatus), "SettlementConduit/invalid-prior");
+        Leg leg = _leg(path);
+        require(lookup[ilk][leg][ref] == 0, "SettlementConduit/ref-already-used");
 
         id = ++count;
-        lookup[key] = id;
+        lookup[ilk][leg][ref] = id;
         uint256 eta = block.timestamp + delay;
         settlements[id] = Settlement({
-            ilk: ilk, leg: leg, status: Status.Pending, wad: wad, eta: eta, prior: prior, ref: ref, route: _route(ilk)
+            ilk: ilk, path: path, status: Status.Pending, wad: wad, eta: eta, prior: prior, ref: ref, target: target
         });
-        emit Approve(id, ilk, leg, wad, eta, prior, ref);
+        emit Approve(id, ilk, path, wad, eta, prior, ref);
     }
 
     /// @notice Cancels a pending settlement leg and frees its reference.
-    /// @dev Available to approvers and wards, also while stopped. Legs that depend on `id` can no longer execute.
+    /// @dev Available to approvers and wards, also while stopped. Legs that depend on `id` can no longer execute
+    ///      unless they are cancelled and re-approved with a new `prior`.
     /// @param id Id of the leg.
     function cancel(uint256 id) external {
         require(approvers[msg.sender] == 1 || wards[msg.sender] == 1, "SettlementConduit/not-authorized");
         Settlement storage s = settlements[id];
         require(s.status == Status.Pending, "SettlementConduit/not-pending");
         s.status = Status.Cancelled;
-        delete lookup[keccak256(abi.encode(s.ilk, s.leg, s.ref))];
+        delete lookup[s.ilk][_leg(s.path)][s.ref];
         emit Cancel(id);
+    }
+
+    /// @notice Records that a pending settlement leg was settled outside this contract, for example by an executive
+    ///         that paid it directly. No funds move.
+    /// @dev Available to wards only, also while stopped. The reference stays consumed, so the same obligation
+    ///      cannot be approved again, and legs that depend on `id` become executable.
+    /// @param id Id of the leg.
+    function close(uint256 id) external auth {
+        Settlement storage s = settlements[id];
+        require(s.status == Status.Pending, "SettlementConduit/not-pending");
+        s.status = Status.Closed;
+        emit Close(id);
     }
 
     // --- Settlement execution ---
 
     /// @notice Executes a pending settlement leg.
     /// @dev The whole leg completes atomically or the call reverts and the leg stays pending, for example when
-    ///      the Prime's debt ceiling has no headroom for a `PrimeToCore` draw or its buffer is not funded yet.
+    ///      the Prime's debt ceiling has no headroom for a `Draw` or a `Pull` buffer is not funded yet.
     ///      Requirements:
     ///      - The caller is an operator, the contract is not stopped and the Vat is live.
-    ///      - The leg is pending, its `eta` has passed and its `prior` leg, if any, is done.
-    ///      - The route of its `ilk` is unchanged since approval.
+    ///      - The leg is pending, its `eta` has passed and its `prior` leg, if any, is done or closed.
+    ///      - The address of its path is unchanged since approval.
     ///      - The amount fits in the remaining cap of `(ilk, leg)` for the current cap period.
     /// @param id Id of the leg.
     function exec(uint256 id) external {
@@ -393,44 +402,57 @@ contract SettlementConduit {
         Settlement storage s = settlements[id];
         require(s.status == Status.Pending, "SettlementConduit/not-pending");
         require(block.timestamp >= s.eta, "SettlementConduit/premature");
-        require(s.prior == 0 || settlements[s.prior].status == Status.Done, "SettlementConduit/prior-not-done");
-        require(s.route == _route(s.ilk), "SettlementConduit/route-changed");
+        require(s.prior == 0 || _settled(settlements[s.prior].status), "SettlementConduit/prior-not-done");
+        address target = routes[s.ilk][s.path];
+        require(target == s.target, "SettlementConduit/route-changed");
 
-        Spent storage p = spent[s.ilk][s.leg];
+        Leg leg = _leg(s.path);
+        Spent storage p = spent[s.ilk][leg];
         // A new cap period starts when this execution falls in a different window than the previous one.
-        if (window != 0 && block.timestamp / window != p.last / window) p.wad = 0;
-        uint256 total = p.wad + s.wad;
-        require(total <= cap[s.ilk][s.leg], "SettlementConduit/cap-exceeded");
+        bool reset = window != 0 && block.timestamp / window != p.last / window;
+        uint256 total = (reset ? 0 : p.wad) + s.wad;
+        require(total <= cap[s.ilk][leg], "SettlementConduit/cap-exceeded");
         p.wad = total;
         p.last = block.timestamp;
 
         s.status = Status.Done;
 
-        Route storage r = routes[s.ilk];
-        address to;
-        if (s.leg == Leg.PrimeToCore) {
-            // With a vault, increase the Prime's debt and mint the USDS into its buffer first. Without one, the
-            // Prime has funded the buffer itself and the pull below reverts until it holds the amount.
-            if (r.vault != address(0)) AllocatorVaultLike(r.vault).draw(s.wad);
-            // Pulling from the buffer relies on the allowance granted by its wards to this contract.
-            // forge-lint: disable-next-line(arbitrary-send-erc20)
-            require(usds.transferFrom(r.buffer, address(this), s.wad), "SettlementConduit/transfer-failed");
-            usdsJoin.join(vow, s.wad);
-            to = vow;
-        } else {
-            // Book the payment as Vow sin, then exit the resulting internal dai as USDS to the recipient.
-            vat.suck(vow, address(this), s.wad * RAY);
-            usdsJoin.exit(r.recipient, s.wad);
-            to = r.recipient;
-        }
-        emit Exec(id, s.ilk, s.leg, s.wad, to);
+        address to = leg == Leg.PrimeToCore ? _primeToCore(s.path, target, s.wad) : _coreToPrime(target, s.wad);
+        emit Exec(id, s.ilk, s.path, s.wad, to);
     }
 
     // --- Internals ---
 
-    /// @dev Hash of the current route of `ilk`, used to detect route changes between approval and execution.
-    function _route(bytes32 ilk) internal view returns (bytes32) {
-        Route storage r = routes[ilk];
-        return keccak256(abi.encode(r.vault, r.buffer, r.recipient));
+    /// @dev Direction of a path. `Send` pays out of Core, everything else pays into it.
+    function _leg(Path path) internal pure returns (Leg) {
+        return path == Path.Send ? Leg.CoreToPrime : Leg.PrimeToCore;
+    }
+
+    /// @dev Whether a leg counts as settled for the purpose of a `prior` dependency.
+    function _settled(Status status) internal pure returns (bool) {
+        return status == Status.Done || status == Status.Closed;
+    }
+
+    /// @dev Pulls `wad` USDS from the buffer of `path` into this contract and joins it into the Vow. On `Draw`, the
+    ///      amount is first drawn from the vault `target` into its buffer, increasing the Prime's debt; on `Pull`,
+    ///      `target` is the buffer itself and the call reverts until the Prime has funded it.
+    function _primeToCore(Path path, address target, uint256 wad) internal returns (address to) {
+        address buffer = target;
+        if (path == Path.Draw) {
+            buffer = AllocatorVaultLike(target).buffer();
+            AllocatorVaultLike(target).draw(wad);
+        }
+        // Pulling from the buffer relies on the allowance granted by its wards to this contract.
+        // forge-lint: disable-next-line(arbitrary-send-erc20)
+        require(usds.transferFrom(buffer, address(this), wad), "SettlementConduit/transfer-failed");
+        usdsJoin.join(vow, wad);
+        return vow;
+    }
+
+    /// @dev Books `wad` as Vow sin, then exits the resulting internal dai as USDS to the recipient `target`.
+    function _coreToPrime(address target, uint256 wad) internal returns (address to) {
+        vat.suck(vow, address(this), wad * RAY);
+        usdsJoin.exit(target, wad);
+        return target;
     }
 }

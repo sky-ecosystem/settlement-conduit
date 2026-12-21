@@ -9,7 +9,6 @@ import {VatMock} from "./mocks/VatMock.sol";
 import {UsdsMock} from "./mocks/UsdsMock.sol";
 import {UsdsJoinMock} from "./mocks/UsdsJoinMock.sol";
 import {AllocatorVaultMock} from "./mocks/AllocatorVaultMock.sol";
-import {AllocatorBufferMock} from "./mocks/AllocatorBufferMock.sol";
 import {AuthorityMock} from "./mocks/AuthorityMock.sol";
 
 contract SettlementConduitTest is Test {
@@ -23,12 +22,12 @@ contract SettlementConduitTest is Test {
     VatMock vat;
     UsdsMock usds;
     UsdsJoinMock usdsJoin;
-    AllocatorBufferMock buffer;
     AllocatorVaultMock vault;
     SettlementConduit conduit;
     SettlementConduitMom mom;
     AuthorityMock chief;
 
+    address buffer = makeAddr("buffer");
     address vow = makeAddr("vow");
     address subProxy = makeAddr("subProxy");
     address approver = makeAddr("approver");
@@ -44,9 +43,8 @@ contract SettlementConduitTest is Test {
         usdsJoin = new UsdsJoinMock(address(vat), address(usds));
         usds.rely(address(usdsJoin));
 
-        // Prime allocation system
-        buffer = new AllocatorBufferMock();
-        vault = new AllocatorVaultMock(address(usdsJoin), ILK, address(buffer));
+        // Prime allocation system: the buffer is a plain address that grants the allowance an AllocatorBuffer would
+        vault = new AllocatorVaultMock(address(usdsJoin), ILK, buffer);
         vat.rely(address(vault));
 
         // Conduit and Mom
@@ -60,11 +58,12 @@ contract SettlementConduitTest is Test {
         // Permissions the conduit needs
         vat.rely(address(conduit)); // Core-to-Prime: Vat.suck
         vault.rely(address(conduit)); // Prime-to-Core: AllocatorVault.draw
-        buffer.approve(address(usds), address(conduit), type(uint256).max); // Prime-to-Core: pull from the buffer
+        vm.prank(buffer);
+        usds.approve(address(conduit), type(uint256).max); // Prime-to-Core: pull from the buffer
 
-        // Configuration
-        conduit.file(ILK, "vault", address(vault));
-        conduit.file(ILK, "recipient", subProxy);
+        // Configuration: a drawn route that is also paid
+        conduit.file(ILK, "draw", address(vault));
+        conduit.file(ILK, "send", subProxy);
         conduit.file(ILK, "capPrimeToCore", CAP);
         conduit.file(ILK, "capCoreToPrime", CAP);
         conduit.file("window", WINDOW);
@@ -72,9 +71,9 @@ contract SettlementConduitTest is Test {
         conduit.addOperator(operator);
     }
 
-    function _approve(SettlementConduit.Leg leg, uint256 wad, bytes32 ref, uint256 prior) internal returns (uint256) {
+    function _approve(SettlementConduit.Path path, uint256 wad, bytes32 ref, uint256 prior) internal returns (uint256) {
         vm.prank(approver);
-        return conduit.approve(ILK, leg, wad, ref, prior);
+        return conduit.approve(ILK, path, wad, ref, prior);
     }
 
     function _exec(uint256 id) internal {
@@ -82,8 +81,19 @@ contract SettlementConduitTest is Test {
         conduit.exec(id);
     }
 
+    function _expectCapExceeded(uint256 id) internal {
+        vm.prank(operator);
+        vm.expectRevert("SettlementConduit/cap-exceeded");
+        conduit.exec(id);
+    }
+
     function _status(uint256 id) internal view returns (SettlementConduit.Status status) {
         (,, status,,,,,) = conduit.settlements(id);
+    }
+
+    /// @dev The Prime funds its buffer through its own controller, under its own rate limits
+    function _fundBuffer(uint256 wad) internal {
+        vault.draw(wad);
     }
 
     // --- Constructor ---
@@ -129,9 +139,11 @@ contract SettlementConduitTest is Test {
         vm.expectRevert("SettlementConduit/not-authorized");
         conduit.file("delay", 1);
         vm.expectRevert("SettlementConduit/not-authorized");
-        conduit.file(ILK, "recipient", usr);
+        conduit.file(ILK, "send", usr);
         vm.expectRevert("SettlementConduit/not-authorized");
         conduit.file(ILK, "capPrimeToCore", 1);
+        vm.expectRevert("SettlementConduit/not-authorized");
+        conduit.close(1);
         vm.stopPrank();
     }
 
@@ -168,28 +180,24 @@ contract SettlementConduitTest is Test {
         vm.expectRevert("SettlementConduit/file-unrecognized-param");
         conduit.file(ILK, "bad", 1);
 
+        // Each path is filed on its own and the others stand
         address usr = makeAddr("usr");
-        conduit.file(ILK, "recipient", usr);
-        (address vault_, address buffer_, address recipient_) = conduit.routes(ILK);
-        assertEq(vault_, address(vault));
-        assertEq(buffer_, address(buffer));
-        assertEq(recipient_, usr);
-        // The buffer follows the vault while one is set
-        vm.expectRevert("SettlementConduit/vault-set");
-        conduit.file(ILK, "buffer", usr);
-        conduit.file(ILK, "vault", address(0));
-        (vault_, buffer_,) = conduit.routes(ILK);
-        assertEq(vault_, address(0));
-        assertEq(buffer_, address(0));
-        // Without a vault the buffer is filed directly, and filing a vault again overrides it
-        conduit.file(ILK, "buffer", usr);
-        (, buffer_,) = conduit.routes(ILK);
-        assertEq(buffer_, usr);
-        conduit.file(ILK, "vault", address(vault));
-        (, buffer_,) = conduit.routes(ILK);
-        assertEq(buffer_, address(buffer));
+        conduit.file(ILK, "send", usr);
+        assertEq(conduit.routes(ILK, SettlementConduit.Path.Draw), address(vault));
+        assertEq(conduit.routes(ILK, SettlementConduit.Path.Pull), address(0));
+        assertEq(conduit.routes(ILK, SettlementConduit.Path.Send), usr);
+        conduit.file(ILK, "pull", buffer);
+        assertEq(conduit.routes(ILK, SettlementConduit.Path.Draw), address(vault));
+        assertEq(conduit.routes(ILK, SettlementConduit.Path.Pull), buffer);
+        conduit.file(ILK, "draw", address(0));
+        assertEq(conduit.routes(ILK, SettlementConduit.Path.Draw), address(0));
+        assertEq(conduit.routes(ILK, SettlementConduit.Path.Pull), buffer);
+        assertEq(conduit.routes(ILK, SettlementConduit.Path.Send), usr);
+        conduit.file(ILK, "draw", address(vault));
+        assertEq(conduit.routes(ILK, SettlementConduit.Path.Draw), address(vault));
+        // A vault only serves the ilk it was deployed for
         vm.expectRevert("SettlementConduit/ilk-mismatch");
-        conduit.file("OTHER-ILK", "vault", address(vault));
+        conduit.file("OTHER-ILK", "draw", address(vault));
         vm.expectRevert("SettlementConduit/file-unrecognized-param");
         conduit.file(ILK, "bad", usr);
     }
@@ -199,64 +207,71 @@ contract SettlementConduitTest is Test {
     function testApprove() public {
         conduit.file("delay", 1 days);
         vm.expectEmit(true, true, true, true);
-        emit SettlementConduit.Approve(
-            1, ILK, SettlementConduit.Leg.PrimeToCore, 100 * WAD, block.timestamp + 1 days, 0, REF
-        );
-        uint256 id = _approve(SettlementConduit.Leg.PrimeToCore, 100 * WAD, REF, 0);
+        emit SettlementConduit.Approve(1, ILK, SettlementConduit.Path.Draw, 100 * WAD, block.timestamp + 1 days, 0, REF);
+        uint256 id = _approve(SettlementConduit.Path.Draw, 100 * WAD, REF, 0);
         assertEq(id, 1);
         assertEq(conduit.count(), 1);
 
         (
             bytes32 ilk,
-            SettlementConduit.Leg leg,
+            SettlementConduit.Path path,
             SettlementConduit.Status status,
             uint256 wad,
             uint256 eta,
             uint256 prior,
             bytes32 ref,
-            bytes32 route
+            address target
         ) = conduit.settlements(id);
         assertEq(ilk, ILK);
-        assertEq(uint256(leg), uint256(SettlementConduit.Leg.PrimeToCore));
+        assertEq(uint256(path), uint256(SettlementConduit.Path.Draw));
         assertEq(uint256(status), uint256(SettlementConduit.Status.Pending));
         assertEq(wad, 100 * WAD);
         assertEq(eta, block.timestamp + 1 days);
         assertEq(prior, 0);
         assertEq(ref, REF);
-        assertEq(route, keccak256(abi.encode(address(vault), address(buffer), subProxy)));
-        assertEq(conduit.lookup(keccak256(abi.encode(ILK, SettlementConduit.Leg.PrimeToCore, REF))), id);
+        assertEq(target, address(vault));
+        assertEq(conduit.lookup(ILK, SettlementConduit.Leg.PrimeToCore, REF), id);
     }
 
     function testApproveReverts() public {
         vm.expectRevert("SettlementConduit/not-approver");
-        conduit.approve(ILK, SettlementConduit.Leg.PrimeToCore, 1, REF, 0);
+        conduit.approve(ILK, SettlementConduit.Path.Draw, 1, REF, 0);
 
         vm.startPrank(approver);
         vm.expectRevert("SettlementConduit/zero-wad");
-        conduit.approve(ILK, SettlementConduit.Leg.PrimeToCore, 0, REF, 0);
+        conduit.approve(ILK, SettlementConduit.Path.Draw, 0, REF, 0);
+        // Only configured paths can be approved
         vm.expectRevert("SettlementConduit/route-not-set");
-        conduit.approve("OTHER-ILK", SettlementConduit.Leg.PrimeToCore, 1, REF, 0);
+        conduit.approve(ILK, SettlementConduit.Path.Pull, 1, REF, 0);
         vm.expectRevert("SettlementConduit/route-not-set");
-        conduit.approve("OTHER-ILK", SettlementConduit.Leg.CoreToPrime, 1, REF, 0);
+        conduit.approve("OTHER-ILK", SettlementConduit.Path.Draw, 1, REF, 0);
+        vm.expectRevert("SettlementConduit/route-not-set");
+        conduit.approve("OTHER-ILK", SettlementConduit.Path.Send, 1, REF, 0);
         vm.expectRevert("SettlementConduit/invalid-prior");
-        conduit.approve(ILK, SettlementConduit.Leg.PrimeToCore, 1, REF, 99);
-        conduit.approve(ILK, SettlementConduit.Leg.PrimeToCore, 1, REF, 0);
+        conduit.approve(ILK, SettlementConduit.Path.Draw, 1, REF, 99);
+        conduit.approve(ILK, SettlementConduit.Path.Draw, 1, REF, 0);
         vm.expectRevert("SettlementConduit/ref-already-used");
-        conduit.approve(ILK, SettlementConduit.Leg.PrimeToCore, 1, REF, 0);
-        // The same reference is fine for the other leg
-        conduit.approve(ILK, SettlementConduit.Leg.CoreToPrime, 1, REF, 0);
+        conduit.approve(ILK, SettlementConduit.Path.Draw, 1, REF, 0);
+        // The same reference is fine for the other direction
+        conduit.approve(ILK, SettlementConduit.Path.Send, 1, REF, 0);
         vm.stopPrank();
+
+        // Both Prime-to-Core paths share one reference namespace
+        conduit.file(ILK, "pull", buffer);
+        vm.prank(approver);
+        vm.expectRevert("SettlementConduit/ref-already-used");
+        conduit.approve(ILK, SettlementConduit.Path.Pull, 1, REF, 0);
 
         conduit.file("stopped", 1);
         vm.prank(approver);
         vm.expectRevert("SettlementConduit/stopped");
-        conduit.approve(ILK, SettlementConduit.Leg.PrimeToCore, 1, "other", 0);
+        conduit.approve(ILK, SettlementConduit.Path.Draw, 1, "other", 0);
     }
 
     // --- Cancellation ---
 
     function testCancel() public {
-        uint256 id = _approve(SettlementConduit.Leg.PrimeToCore, 1, REF, 0);
+        uint256 id = _approve(SettlementConduit.Path.Draw, 1, REF, 0);
         vm.prank(operator);
         vm.expectRevert("SettlementConduit/not-authorized");
         conduit.cancel(id);
@@ -266,7 +281,7 @@ contract SettlementConduitTest is Test {
         vm.prank(approver);
         conduit.cancel(id);
         assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Cancelled));
-        assertEq(conduit.lookup(keccak256(abi.encode(ILK, SettlementConduit.Leg.PrimeToCore, REF))), 0);
+        assertEq(conduit.lookup(ILK, SettlementConduit.Leg.PrimeToCore, REF), 0);
 
         vm.prank(approver);
         vm.expectRevert("SettlementConduit/not-pending");
@@ -276,26 +291,74 @@ contract SettlementConduitTest is Test {
         conduit.exec(id);
 
         // The reference is free again, and wards can cancel too, even while stopped
-        uint256 id2 = _approve(SettlementConduit.Leg.PrimeToCore, 1, REF, 0);
+        uint256 id2 = _approve(SettlementConduit.Path.Draw, 1, REF, 0);
         conduit.file("stopped", 1);
         conduit.cancel(id2);
         assertEq(uint256(_status(id2)), uint256(SettlementConduit.Status.Cancelled));
     }
 
+    // --- Closure ---
+
+    function testClose() public {
+        uint256 inflow = _approve(SettlementConduit.Path.Draw, 1, REF, 0);
+        uint256 payout = _approve(SettlementConduit.Path.Send, 1, REF, inflow);
+
+        // Wards only: approvers cancel, they do not record external settlements
+        vm.prank(approver);
+        vm.expectRevert("SettlementConduit/not-authorized");
+        conduit.close(inflow);
+        vm.prank(operator);
+        vm.expectRevert("SettlementConduit/prior-not-done");
+        conduit.exec(payout);
+
+        // An executive settled the inflow directly, so governance closes the conduit's record of it
+        vm.expectEmit(true, true, true, true);
+        emit SettlementConduit.Close(inflow);
+        conduit.close(inflow);
+        assertEq(uint256(_status(inflow)), uint256(SettlementConduit.Status.Closed));
+        // The reference stays consumed and the leg is final
+        assertEq(conduit.lookup(ILK, SettlementConduit.Leg.PrimeToCore, REF), inflow);
+        vm.prank(approver);
+        vm.expectRevert("SettlementConduit/ref-already-used");
+        conduit.approve(ILK, SettlementConduit.Path.Draw, 1, REF, 0);
+        vm.expectRevert("SettlementConduit/not-pending");
+        conduit.close(inflow);
+        vm.prank(approver);
+        vm.expectRevert("SettlementConduit/not-pending");
+        conduit.cancel(inflow);
+        vm.prank(operator);
+        vm.expectRevert("SettlementConduit/not-pending");
+        conduit.exec(inflow);
+        // Nothing moved
+        assertEq(vault.drawn(), 0);
+        assertEq(vat.dai(vow), 0);
+        // A closed leg satisfies the dependency of the legs that wait for it, now and at approval
+        _exec(payout);
+        _approve(SettlementConduit.Path.Send, 1, "later", inflow);
+
+        // Closing stays available while stopped, like cancelling
+        uint256 other = _approve(SettlementConduit.Path.Draw, 1, "other", 0);
+        conduit.file("stopped", 1);
+        conduit.close(other);
+        assertEq(uint256(_status(other)), uint256(SettlementConduit.Status.Closed));
+        vm.expectRevert("SettlementConduit/not-pending");
+        conduit.close(99);
+    }
+
     // --- Execution ---
 
-    function testExecPrimeToCore() public {
+    function testExecDraw() public {
         uint256 wad = 1_000_000 * WAD;
-        uint256 id = _approve(SettlementConduit.Leg.PrimeToCore, wad, REF, 0);
+        uint256 id = _approve(SettlementConduit.Path.Draw, wad, REF, 0);
         uint256 supplyBefore = usds.totalSupply();
 
         vm.expectEmit(true, true, true, true);
-        emit SettlementConduit.Exec(id, ILK, SettlementConduit.Leg.PrimeToCore, wad, vow);
+        emit SettlementConduit.Exec(id, ILK, SettlementConduit.Path.Draw, wad, vow);
         _exec(id);
 
         assertEq(vault.drawn(), wad); // Prime debt increased
         assertEq(vat.dai(vow), wad * RAY); // Core surplus credited
-        assertEq(usds.balanceOf(address(buffer)), 0); // USDS only passed through the buffer
+        assertEq(usds.balanceOf(buffer), 0); // USDS only passed through the buffer
         assertEq(usds.balanceOf(address(conduit)), 0); // and through the conduit
         assertEq(vat.dai(address(conduit)), 0);
         assertEq(usds.totalSupply(), supplyBefore); // minted and burned within the leg
@@ -310,12 +373,39 @@ contract SettlementConduitTest is Test {
         conduit.exec(id);
     }
 
-    function testExecCoreToPrime() public {
+    function testExecPull() public {
+        // The same Prime also has a pre-funded path: it moves USDS into its buffer itself and nothing is drawn
+        conduit.file(ILK, "pull", buffer);
+        uint256 wad = 1_000_000 * WAD;
+        uint256 id = _approve(SettlementConduit.Path.Pull, wad, REF, 0);
+
+        // Until the Prime funds the buffer the leg cannot execute and stays pending
+        vm.prank(operator);
+        vm.expectRevert("Usds/insufficient-balance");
+        conduit.exec(id);
+        assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Pending));
+
+        _fundBuffer(wad);
+        uint256 supplyBefore = usds.totalSupply();
+        vm.expectEmit(true, true, true, true);
+        emit SettlementConduit.Exec(id, ILK, SettlementConduit.Path.Pull, wad, vow);
+        _exec(id);
+
+        assertEq(usds.balanceOf(buffer), 0);
+        assertEq(vat.dai(vow), wad * RAY); // Core surplus credited
+        assertEq(usds.totalSupply(), supplyBefore - wad); // burned on join
+        assertEq(vault.drawn(), wad); // the Prime's own funding draw; the conduit drew nothing
+        assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Done));
+        (uint256 spentWad,) = conduit.spent(ILK, SettlementConduit.Leg.PrimeToCore);
+        assertEq(spentWad, wad);
+    }
+
+    function testExecSend() public {
         uint256 wad = 500_000 * WAD;
-        uint256 id = _approve(SettlementConduit.Leg.CoreToPrime, wad, REF, 0);
+        uint256 id = _approve(SettlementConduit.Path.Send, wad, REF, 0);
 
         vm.expectEmit(true, true, true, true);
-        emit SettlementConduit.Exec(id, ILK, SettlementConduit.Leg.CoreToPrime, wad, subProxy);
+        emit SettlementConduit.Exec(id, ILK, SettlementConduit.Path.Send, wad, subProxy);
         _exec(id);
 
         assertEq(usds.balanceOf(subProxy), wad); // Prime paid
@@ -330,62 +420,31 @@ contract SettlementConduitTest is Test {
         assertEq(spentLast, block.timestamp);
     }
 
-    function testExecCoreToPrimeRecipientOnly() public {
+    function testExecSendRecipientOnly() public {
         // A SubProxy without an allocator vault, such as SkyBase or Keel, can be paid but never drawn from
         bytes32 key = "SKYBASE";
         address skybase = makeAddr("skybase");
-        conduit.file(key, "recipient", skybase);
+        conduit.file(key, "send", skybase);
         conduit.file(key, "capCoreToPrime", CAP);
         vm.prank(approver);
         vm.expectRevert("SettlementConduit/route-not-set");
-        conduit.approve(key, SettlementConduit.Leg.PrimeToCore, 1, REF, 0);
+        conduit.approve(key, SettlementConduit.Path.Draw, 1, REF, 0);
+        vm.prank(approver);
+        vm.expectRevert("SettlementConduit/route-not-set");
+        conduit.approve(key, SettlementConduit.Path.Pull, 1, REF, 0);
 
         // A Core-to-Prime leg stands alone: there is no Prime-to-Core leg to depend on
         uint256 wad = 200_000 * WAD;
         vm.prank(approver);
-        uint256 id = conduit.approve(key, SettlementConduit.Leg.CoreToPrime, wad, REF, 0);
+        uint256 id = conduit.approve(key, SettlementConduit.Path.Send, wad, REF, 0);
         _exec(id);
         assertEq(usds.balanceOf(skybase), wad);
         assertEq(vat.sin(vow), wad * RAY);
         assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Done));
     }
 
-    function testExecPrimeToCorePrimeFunded() public {
-        // A Prime that operates its vault through its own controller funds the buffer itself; nothing is drawn
-        bytes32 key = "ALLOCATOR-ALM-A";
-        AllocatorBufferMock almBuffer = new AllocatorBufferMock();
-        almBuffer.approve(address(usds), address(conduit), type(uint256).max);
-        conduit.file(key, "buffer", address(almBuffer));
-        conduit.file(key, "capPrimeToCore", CAP);
-        uint256 wad = 1_000_000 * WAD;
-        vm.prank(approver);
-        uint256 id = conduit.approve(key, SettlementConduit.Leg.PrimeToCore, wad, REF, 0);
-
-        // Until the Prime funds the buffer the leg cannot execute and stays pending
-        vm.prank(operator);
-        vm.expectRevert("Usds/insufficient-balance");
-        conduit.exec(id);
-        assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Pending));
-
-        // The Prime draws through its own controller, under its own rate limits, and leaves the amount in its buffer
-        AllocatorVaultMock almVault = new AllocatorVaultMock(address(usdsJoin), key, address(almBuffer));
-        vat.rely(address(almVault));
-        almVault.draw(wad);
-        uint256 supplyBefore = usds.totalSupply();
-        vm.expectEmit(true, true, true, true);
-        emit SettlementConduit.Exec(id, key, SettlementConduit.Leg.PrimeToCore, wad, vow);
-        _exec(id);
-
-        assertEq(usds.balanceOf(address(almBuffer)), 0);
-        assertEq(vat.dai(vow), wad * RAY); // Core surplus credited
-        assertEq(usds.totalSupply(), supplyBefore - wad); // burned on join
-        assertEq(almVault.drawn(), wad); // the Prime's own draw; the conduit drew nothing
-        assertEq(vault.drawn(), 0);
-        assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Done));
-    }
-
     function testExecReverts() public {
-        uint256 id = _approve(SettlementConduit.Leg.CoreToPrime, 1, REF, 0);
+        uint256 id = _approve(SettlementConduit.Path.Send, 1, REF, 0);
 
         vm.expectRevert("SettlementConduit/not-operator");
         conduit.exec(id);
@@ -408,12 +467,12 @@ contract SettlementConduitTest is Test {
 
     function testExecTransferFailed() public {
         uint256 wad = 100 * WAD;
-        uint256 id = _approve(SettlementConduit.Leg.PrimeToCore, wad, REF, 0);
+        uint256 id = _approve(SettlementConduit.Path.Draw, wad, REF, 0);
 
         // A pull the token does not confirm reverts the whole leg, draw included, and the leg stays pending
         vm.mockCall(
             address(usds),
-            abi.encodeWithSelector(UsdsMock.transferFrom.selector, address(buffer), address(conduit), wad),
+            abi.encodeWithSelector(UsdsMock.transferFrom.selector, buffer, address(conduit), wad),
             abi.encode(false)
         );
         vm.prank(operator);
@@ -421,7 +480,7 @@ contract SettlementConduitTest is Test {
         conduit.exec(id);
         vm.clearMockedCalls();
         assertEq(vault.drawn(), 0);
-        assertEq(usds.balanceOf(address(buffer)), 0);
+        assertEq(usds.balanceOf(buffer), 0);
         assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Pending));
 
         // Once the token behaves the leg executes
@@ -431,7 +490,7 @@ contract SettlementConduitTest is Test {
 
     function testExecDelay() public {
         conduit.file("delay", 1 days);
-        uint256 id = _approve(SettlementConduit.Leg.CoreToPrime, 1, REF, 0);
+        uint256 id = _approve(SettlementConduit.Path.Send, 1, REF, 0);
         vm.prank(operator);
         vm.expectRevert("SettlementConduit/premature");
         conduit.exec(id);
@@ -440,8 +499,8 @@ contract SettlementConduitTest is Test {
     }
 
     function testExecPrior() public {
-        uint256 inflow = _approve(SettlementConduit.Leg.PrimeToCore, 1, REF, 0);
-        uint256 payout = _approve(SettlementConduit.Leg.CoreToPrime, 1, REF, inflow);
+        uint256 inflow = _approve(SettlementConduit.Path.Draw, 1, REF, 0);
+        uint256 payout = _approve(SettlementConduit.Path.Send, 1, REF, inflow);
         vm.prank(operator);
         vm.expectRevert("SettlementConduit/prior-not-done");
         conduit.exec(payout);
@@ -449,98 +508,161 @@ contract SettlementConduitTest is Test {
         _exec(payout);
     }
 
+    function testExecPriorCancelled() public {
+        // A dependent leg whose prior was cancelled is stuck until it is cancelled and re-approved with the
+        // replacement as prior; its reference is free again after the cancellation
+        uint256 inflow = _approve(SettlementConduit.Path.Draw, 1, REF, 0);
+        uint256 payout = _approve(SettlementConduit.Path.Send, 1, REF, inflow);
+        vm.prank(approver);
+        conduit.cancel(inflow);
+        uint256 replacement = _approve(SettlementConduit.Path.Draw, 1, REF, 0);
+        _exec(replacement);
+        vm.prank(operator);
+        vm.expectRevert("SettlementConduit/prior-not-done");
+        conduit.exec(payout);
+        vm.prank(approver);
+        conduit.cancel(payout);
+        uint256 payout2 = _approve(SettlementConduit.Path.Send, 1, REF, replacement);
+        _exec(payout2);
+    }
+
     function testExecRouteChanged() public {
-        uint256 id = _approve(SettlementConduit.Leg.CoreToPrime, 1, REF, 0);
-        conduit.file(ILK, "recipient", makeAddr("newSubProxy"));
+        uint256 payout = _approve(SettlementConduit.Path.Send, 1, REF, 0);
+        uint256 inflow = _approve(SettlementConduit.Path.Draw, 1, REF, 0);
+
+        // Changing the path of a leg makes it non-executable
+        conduit.file(ILK, "send", makeAddr("newSubProxy"));
         vm.prank(operator);
         vm.expectRevert("SettlementConduit/route-changed");
-        conduit.exec(id);
-        // Restoring the route makes the leg executable again
-        conduit.file(ILK, "recipient", subProxy);
-        _exec(id);
+        conduit.exec(payout);
+        // Other paths of the ilk are not affected
+        conduit.file(ILK, "pull", buffer);
+        _exec(inflow);
+        // Restoring the path makes the leg executable again
+        conduit.file(ILK, "send", subProxy);
+        _exec(payout);
+
+        // Disabling a path counts as a change too
+        uint256 inflow2 = _approve(SettlementConduit.Path.Draw, 1, "other", 0);
+        conduit.file(ILK, "draw", address(0));
+        vm.prank(operator);
+        vm.expectRevert("SettlementConduit/route-changed");
+        conduit.exec(inflow2);
     }
 
     function testExecCap() public {
-        uint256 a = _approve(SettlementConduit.Leg.CoreToPrime, CAP, "a", 0);
-        uint256 b = _approve(SettlementConduit.Leg.CoreToPrime, 1, "b", 0);
+        uint256 a = _approve(SettlementConduit.Path.Send, CAP, "a", 0);
+        uint256 b = _approve(SettlementConduit.Path.Send, 1, "b", 0);
         _exec(a);
         // Splitting cannot bypass the aggregate cap within the window
-        vm.prank(operator);
-        vm.expectRevert("SettlementConduit/cap-exceeded");
-        conduit.exec(b);
+        _expectCapExceeded(b);
         // The other leg has its own cap
-        uint256 c = _approve(SettlementConduit.Leg.PrimeToCore, CAP, "c", 0);
+        uint256 c = _approve(SettlementConduit.Path.Draw, CAP, "c", 0);
         _exec(c);
         // Next window
         vm.warp((block.timestamp / WINDOW + 1) * WINDOW);
         _exec(b);
     }
 
+    function testExecCapSharedAcrossPaths() public {
+        // Both Prime-to-Core paths count against the one Prime-to-Core cap
+        conduit.file(ILK, "pull", buffer);
+        uint256 a = _approve(SettlementConduit.Path.Draw, CAP, "a", 0);
+        uint256 b = _approve(SettlementConduit.Path.Pull, 1, "b", 0);
+        _fundBuffer(1);
+        _exec(a);
+        _expectCapExceeded(b);
+        (uint256 spentWad,) = conduit.spent(ILK, SettlementConduit.Leg.PrimeToCore);
+        assertEq(spentWad, CAP);
+        vm.warp((block.timestamp / WINDOW + 1) * WINDOW);
+        _exec(b);
+    }
+
     function testExecCapNoWindow() public {
         conduit.file("window", 0);
-        uint256 a = _approve(SettlementConduit.Leg.CoreToPrime, CAP, "a", 0);
-        uint256 b = _approve(SettlementConduit.Leg.CoreToPrime, 1, "b", 0);
+        uint256 a = _approve(SettlementConduit.Path.Send, CAP, "a", 0);
+        uint256 b = _approve(SettlementConduit.Path.Send, 1, "b", 0);
         _exec(a);
         vm.warp(block.timestamp + 365 days);
-        vm.prank(operator);
-        vm.expectRevert("SettlementConduit/cap-exceeded");
-        conduit.exec(b);
+        _expectCapExceeded(b);
         // Moving to periodic caps: the lifetime count belongs to an earlier period, so the counter restarts
         conduit.file("window", WINDOW);
         _exec(b);
     }
 
     function testExecCapWindowChangeKeepsSpent() public {
-        uint256 a = _approve(SettlementConduit.Leg.CoreToPrime, CAP, "a", 0);
-        uint256 b = _approve(SettlementConduit.Leg.CoreToPrime, 1, "b", 0);
+        uint256 a = _approve(SettlementConduit.Path.Send, CAP, "a", 0);
+        uint256 b = _approve(SettlementConduit.Path.Send, 1, "b", 0);
         _exec(a);
 
         // Filing a new window does not grant a fresh cap by itself
         conduit.file("window", WINDOW * 2);
-        vm.prank(operator);
-        vm.expectRevert("SettlementConduit/cap-exceeded");
-        conduit.exec(b);
+        _expectCapExceeded(b);
         conduit.file("window", WINDOW / 2);
-        vm.prank(operator);
-        vm.expectRevert("SettlementConduit/cap-exceeded");
-        conduit.exec(b);
+        _expectCapExceeded(b);
         conduit.file("window", 0);
-        vm.prank(operator);
-        vm.expectRevert("SettlementConduit/cap-exceeded");
-        conduit.exec(b);
+        _expectCapExceeded(b);
 
         // A longer window extends the running period past the old boundary
         conduit.file("window", WINDOW * 2);
         vm.warp((block.timestamp / WINDOW + 1) * WINDOW);
-        vm.prank(operator);
-        vm.expectRevert("SettlementConduit/cap-exceeded");
-        conduit.exec(b);
+        _expectCapExceeded(b);
         // until its own boundary
         vm.warp((block.timestamp / (WINDOW * 2) + 1) * (WINDOW * 2));
         _exec(b);
     }
 
     function testExecCapWindowShortened() public {
-        uint256 a = _approve(SettlementConduit.Leg.CoreToPrime, CAP, "a", 0);
-        uint256 b = _approve(SettlementConduit.Leg.CoreToPrime, 1, "b", 0);
+        uint256 a = _approve(SettlementConduit.Path.Send, CAP, "a", 0);
+        uint256 b = _approve(SettlementConduit.Path.Send, 1, "b", 0);
         _exec(a);
         uint256 last = block.timestamp;
 
         // Same period under the shorter window: the counter stands
         conduit.file("window", 7 days);
         vm.warp((last / 7 days + 1) * 7 days - 1);
-        vm.prank(operator);
-        vm.expectRevert("SettlementConduit/cap-exceeded");
-        conduit.exec(b);
+        _expectCapExceeded(b);
         // Next period under the shorter window: the counter restarts, as the new length means
         vm.warp(block.timestamp + 1);
+        _exec(b);
+    }
+
+    function testExecCapWindowLengthenedCountsRunningPeriod() public {
+        // Documented effect: a longer window counts only the running period's spend. Two full periods execute
+        // under the old window; after doubling the window and raising the cap, the doubled period admits
+        // the new cap less the running period's spend, not less both periods' spend.
+        uint256 start = (block.timestamp / (WINDOW * 2)) * (WINDOW * 2);
+        vm.warp(start + 1);
+        _exec(_approve(SettlementConduit.Path.Send, CAP, "a", 0));
+        vm.warp(start + WINDOW + 1);
+        _exec(_approve(SettlementConduit.Path.Send, CAP, "b", 0));
+
+        conduit.file("window", WINDOW * 2);
+        conduit.file(ILK, "capCoreToPrime", CAP * 5 / 2);
+        uint256 over = _approve(SettlementConduit.Path.Send, CAP * 3 / 2 + 1, "over", 0);
+        _expectCapExceeded(over);
+        _exec(_approve(SettlementConduit.Path.Send, CAP * 3 / 2, "c", 0));
+        (uint256 spentWad,) = conduit.spent(ILK, SettlementConduit.Leg.CoreToPrime);
+        assertEq(spentWad, CAP * 5 / 2); // while the doubled period actually saw 3.5 caps
+    }
+
+    function testExecCapWindowNonMultipleMovesReset() public {
+        // Documented effect: a new window that is not a multiple of the old one can bring the next restart forward
+        uint256 start = (block.timestamp / 90 days) * 90 days;
+        vm.warp(start + 40 days); // 30-day period [30, 60) and 45-day period [0, 45)
+        _exec(_approve(SettlementConduit.Path.Send, CAP, "a", 0));
+        uint256 b = _approve(SettlementConduit.Path.Send, 1, "b", 0);
+
+        vm.warp(start + 46 days); // still in the 30-day period, past the 45-day boundary
+        _expectCapExceeded(b);
+        conduit.file("window", 45 days);
         _exec(b);
     }
 
     // --- Mom ---
 
     function testMomStop() public {
-        uint256 id = _approve(SettlementConduit.Leg.CoreToPrime, 1, REF, 0);
+        uint256 id = _approve(SettlementConduit.Path.Send, 1, REF, 0);
 
         vm.prank(makeAddr("nobody"));
         vm.expectRevert("SettlementConduitMom/not-authorized");

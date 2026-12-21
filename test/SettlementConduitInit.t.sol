@@ -29,11 +29,13 @@ interface AllocatorRolesLike {
 }
 
 interface AllocatorVaultLike {
+    function wards(address usr) external view returns (uint256);
+    function roles() external view returns (address);
     function draw(uint256 wad) external;
 }
 
 /// @dev Mainnet fork: deploys with the real Core, initializes as the PauseProxy and Spark's SubProxy would, and runs
-///      one full settlement against the production Vat, UsdsJoin and Spark allocator vault.
+///      full settlements against the production Vat, UsdsJoin and Spark allocator vault, drawn and pre-funded.
 contract SettlementConduitInitTest is DssTest {
     address constant LOG = 0xdA0Ab1e0017DEbCd72Be8599041a2aa3bA7e740F;
     bytes32 constant SPARK_ILK = "ALLOCATOR-SPARK-A";
@@ -91,12 +93,34 @@ contract SettlementConduitInitTest is DssTest {
         cfg.operators[0] = operator;
     }
 
+    /// @dev Spark drawn by the conduit and paid
     function _sparkRoute() internal view returns (SettlementConduitRouteConfig memory cfg) {
         cfg.ilk = SPARK_ILK;
         cfg.vault = sparkVault;
         cfg.recipient = sparkSubProxy;
         cfg.capPrimeToCore = CAP;
         cfg.capCoreToPrime = CAP;
+    }
+
+    /// @dev Spark funding its buffer itself and paid
+    function _sparkPreFundedRoute() internal view returns (SettlementConduitRouteConfig memory cfg) {
+        cfg.ilk = SPARK_ILK;
+        cfg.buffer = sparkBuffer;
+        cfg.recipient = sparkSubProxy;
+        cfg.capPrimeToCore = CAP;
+        cfg.capCoreToPrime = CAP;
+    }
+
+    /// @dev What Spark's SubProxy grants, with or without draw access
+    function _sparkPrimeConfig(address vault) internal view returns (SettlementConduitPrimeConfig memory cfg) {
+        cfg.ilk = SPARK_ILK;
+        cfg.chainlog = LOG;
+        cfg.conduitKey = CONDUIT_KEY;
+        cfg.conduit = inst.conduit;
+        cfg.vault = vault;
+        cfg.buffer = sparkBuffer;
+        cfg.role = DRAW_ROLE;
+        cfg.allowance = type(uint256).max;
     }
 
     /// @dev External so that `vm.expectRevert` applies to the whole init rather than to its first external call
@@ -114,41 +138,57 @@ contract SettlementConduitInitTest is DssTest {
         vm.stopPrank();
     }
 
-    function _initSpark() internal {
-        this._init(inst, _config());
-        this._initRoute(_sparkRoute());
+    function _primeInit(SettlementConduitPrimeConfig memory cfg) external {
         vm.startPrank(sparkSubProxy);
-        SettlementConduitPrimeInit.init(
-            SettlementConduitPrimeConfig({
-                ilk: SPARK_ILK,
-                roles: roles,
-                vault: sparkVault,
-                buffer: sparkBuffer,
-                usds: address(usds),
-                conduit: inst.conduit,
-                role: DRAW_ROLE,
-                allowance: type(uint256).max
-            })
-        );
+        dss.chainlog.getAddress("MCD_PAUSE_PROXY");
+        SettlementConduitPrimeInit.init(cfg);
         vm.stopPrank();
     }
 
+    function _primeRevoke(SettlementConduitPrimeConfig memory cfg) external {
+        vm.startPrank(sparkSubProxy);
+        dss.chainlog.getAddress("MCD_PAUSE_PROXY");
+        SettlementConduitPrimeInit.revoke(cfg);
+        vm.stopPrank();
+    }
+
+    function _initSpark() internal {
+        this._init(inst, _config());
+        this._initRoute(_sparkRoute());
+        this._primeInit(_sparkPrimeConfig(sparkVault));
+    }
+
+    function _initSparkPreFunded() internal {
+        this._init(inst, _config());
+        this._initRoute(_sparkPreFundedRoute());
+        this._primeInit(_sparkPrimeConfig(address(0)));
+    }
+
     /// @dev Lifts the ilk and global debt ceilings when the live state leaves no room for `rad`, so the test does not
-    ///      depend on Spark's utilisation at the forked block.
+    ///      depend on Spark's utilisation at the forked block. Values are read before each prank, which the next call
+    ///      consumes, getter or not.
     function _ensureHeadroom(uint256 rad) internal {
         (uint256 Art, uint256 rate,, uint256 line,) = dss.vat.ilks(SPARK_ILK);
         if (Art * rate + rad > line) {
+            uint256 newLine = Art * rate + rad;
             vm.prank(pauseProxy);
-            dss.vat.file(SPARK_ILK, "line", Art * rate + rad);
+            dss.vat.file(SPARK_ILK, "line", newLine);
         }
-        if (dss.vat.debt() + rad > dss.vat.Line()) {
+        uint256 debt = dss.vat.debt();
+        uint256 Line = dss.vat.Line();
+        if (debt + rad > Line) {
+            uint256 newLine = debt + rad;
             vm.prank(pauseProxy);
-            dss.vat.file("Line", dss.vat.debt() + rad);
+            dss.vat.file("Line", newLine);
         }
     }
 
     function _divup(uint256 x, uint256 y) internal pure returns (uint256) {
         return x == 0 ? 0 : (x - 1) / y + 1;
+    }
+
+    function _canDraw() internal view returns (bool) {
+        return AllocatorRolesLike(roles).canCall(SPARK_ILK, inst.conduit, sparkVault, AllocatorVaultLike.draw.selector);
     }
 
     // --- Deploy ---
@@ -209,10 +249,9 @@ contract SettlementConduitInitTest is DssTest {
         this._init(inst, _config());
         this._initRoute(_sparkRoute());
 
-        (address vault, address buffer, address recipient) = conduit.routes(SPARK_ILK);
-        assertEq(vault, sparkVault);
-        assertEq(buffer, sparkBuffer); // read from the vault, never from the config
-        assertEq(recipient, sparkSubProxy);
+        assertEq(conduit.routes(SPARK_ILK, SettlementConduit.Path.Draw), sparkVault);
+        assertEq(conduit.routes(SPARK_ILK, SettlementConduit.Path.Pull), address(0));
+        assertEq(conduit.routes(SPARK_ILK, SettlementConduit.Path.Send), sparkSubProxy);
         assertEq(conduit.cap(SPARK_ILK, SettlementConduit.Leg.PrimeToCore), CAP);
         assertEq(conduit.cap(SPARK_ILK, SettlementConduit.Leg.CoreToPrime), CAP);
 
@@ -228,37 +267,28 @@ contract SettlementConduitInitTest is DssTest {
                 capCoreToPrime: CAP
             })
         );
-        (vault, buffer, recipient) = conduit.routes("KEEL");
-        assertEq(vault, address(0));
-        assertEq(buffer, address(0));
-        assertEq(recipient, keel);
+        assertEq(conduit.routes("KEEL", SettlementConduit.Path.Draw), address(0));
+        assertEq(conduit.routes("KEEL", SettlementConduit.Path.Pull), address(0));
+        assertEq(conduit.routes("KEEL", SettlementConduit.Path.Send), keel);
 
-        // Switching Spark to a Prime-funded route clears the vault and files the buffer directly
-        this._initRoute(
-            SettlementConduitRouteConfig({
-                ilk: SPARK_ILK,
-                vault: address(0),
-                buffer: sparkBuffer,
-                recipient: sparkSubProxy,
-                capPrimeToCore: CAP,
-                capCoreToPrime: CAP
-            })
-        );
-        (vault, buffer, recipient) = conduit.routes(SPARK_ILK);
-        assertEq(vault, address(0));
-        assertEq(buffer, sparkBuffer);
-        assertEq(recipient, sparkSubProxy);
+        // Both Prime-to-Core paths at once: the approver picks one per leg
+        SettlementConduitRouteConfig memory both = _sparkRoute();
+        both.buffer = sparkBuffer;
+        this._initRoute(both);
+        assertEq(conduit.routes(SPARK_ILK, SettlementConduit.Path.Draw), sparkVault);
+        assertEq(conduit.routes(SPARK_ILK, SettlementConduit.Path.Pull), sparkBuffer);
+
+        // Pre-funded only: the draw path is cleared
+        this._initRoute(_sparkPreFundedRoute());
+        assertEq(conduit.routes(SPARK_ILK, SettlementConduit.Path.Draw), address(0));
+        assertEq(conduit.routes(SPARK_ILK, SettlementConduit.Path.Pull), sparkBuffer);
+        assertEq(conduit.routes(SPARK_ILK, SettlementConduit.Path.Send), sparkSubProxy);
     }
 
     function testInitRouteReverts() public {
         this._init(inst, _config());
         SettlementConduitRouteConfig memory cfg = _sparkRoute();
 
-        cfg.buffer = sparkBuffer;
-        vm.expectRevert("SettlementConduitInit/buffer-with-vault");
-        this._initRoute(cfg);
-
-        cfg = _sparkRoute();
         cfg.ilk = "ALLOCATOR-SPARK-B";
         vm.expectRevert("SettlementConduitInit/ilk-mismatch");
         this._initRoute(cfg);
@@ -266,6 +296,12 @@ contract SettlementConduitInitTest is DssTest {
         cfg = _sparkRoute();
         cfg.vault = dss.chainlog.getAddress("ALLOCATOR_BLOOM_A_VAULT"); // Grove's vault under Spark's ilk
         vm.expectRevert("SettlementConduitInit/ilk-mismatch");
+        this._initRoute(cfg);
+
+        // A pre-funded buffer must be the ilk's registered buffer
+        cfg = _sparkPreFundedRoute();
+        cfg.buffer = sparkSubProxy;
+        vm.expectRevert("SettlementConduitInit/buffer-not-registered");
         this._initRoute(cfg);
 
         vm.expectRevert("SettlementConduitInit/empty-route");
@@ -286,34 +322,81 @@ contract SettlementConduitInitTest is DssTest {
     function testPrimeInit() public {
         _initSpark();
 
-        assertTrue(
-            AllocatorRolesLike(roles).canCall(SPARK_ILK, inst.conduit, sparkVault, AllocatorVaultLike.draw.selector)
-        );
-        // Draw only: no other vault function and no ward access
+        assertTrue(_canDraw());
+        // Draw only: no other vault function and no ward access, which `canCall` does not cover
         assertFalse(
             AllocatorRolesLike(roles).canCall(SPARK_ILK, inst.conduit, sparkVault, bytes4(keccak256("wipe(uint256)")))
         );
+        assertEq(AllocatorVaultLike(sparkVault).wards(inst.conduit), 0);
         assertEq(usds.allowance(sparkBuffer, inst.conduit), type(uint256).max);
     }
 
-    // --- Full settlement against production contracts ---
+    function testPrimeInitPreFunded() public {
+        _initSparkPreFunded();
+
+        // Only the allowance; the conduit cannot draw
+        assertFalse(_canDraw());
+        assertEq(AllocatorVaultLike(sparkVault).wards(inst.conduit), 0);
+        assertEq(usds.allowance(sparkBuffer, inst.conduit), type(uint256).max);
+    }
+
+    function testPrimeInitReverts() public {
+        this._init(inst, _config());
+        SettlementConduitPrimeConfig memory cfg = _sparkPrimeConfig(sparkVault);
+
+        // Core has not filed the route yet
+        vm.expectRevert("SettlementConduitPrimeInit/draw-route-mismatch");
+        this._primeInit(cfg);
+        cfg.vault = address(0);
+        vm.expectRevert("SettlementConduitPrimeInit/pull-route-mismatch");
+        this._primeInit(cfg);
+
+        this._initRoute(_sparkRoute());
+        cfg = _sparkPrimeConfig(sparkVault);
+        cfg.conduit = address(this);
+        vm.expectRevert("SettlementConduitPrimeInit/conduit-mismatch");
+        this._primeInit(cfg);
+
+        cfg = _sparkPrimeConfig(sparkVault);
+        cfg.buffer = sparkSubProxy;
+        vm.expectRevert("SettlementConduitPrimeInit/buffer-mismatch");
+        this._primeInit(cfg);
+
+        cfg = _sparkPrimeConfig(dss.chainlog.getAddress("ALLOCATOR_BLOOM_A_VAULT"));
+        vm.expectRevert("SettlementConduitPrimeInit/ilk-mismatch");
+        this._primeInit(cfg);
+
+        assertEq(usds.allowance(sparkBuffer, inst.conduit), 0);
+        assertFalse(_canDraw());
+    }
+
+    function testPrimeRevoke() public {
+        _initSpark();
+        this._primeRevoke(_sparkPrimeConfig(sparkVault));
+
+        assertFalse(_canDraw());
+        assertEq(usds.allowance(sparkBuffer, inst.conduit), 0);
+    }
+
+    // --- Full settlements against production contracts ---
 
     function testSettlement() public {
         _initSpark();
 
         uint256 take = 1_000_000 * WAD;
         uint256 pay = 400_000 * WAD;
-        _ensureHeadroom(take * RAY);
 
         vm.startPrank(approver);
-        uint256 inflow = conduit.approve(SPARK_ILK, SettlementConduit.Leg.PrimeToCore, take, "2026-11", 0);
-        uint256 payout = conduit.approve(SPARK_ILK, SettlementConduit.Leg.CoreToPrime, pay, "2026-11", inflow);
+        uint256 inflow = conduit.approve(SPARK_ILK, SettlementConduit.Path.Draw, take, "2026-11", 0);
+        uint256 payout = conduit.approve(SPARK_ILK, SettlementConduit.Path.Send, pay, "2026-11", inflow);
         vm.stopPrank();
 
         vm.warp(block.timestamp + DELAY);
-        // Settle the ilk's accrual first so that the deltas below are exactly the settlement amounts
+        // Settle the ilk's accrual first so that the deltas below are exactly the settlement amounts, then make
+        // room for the debt increase as `draw` rounds it
         dss.jug.drip(SPARK_ILK);
         (, uint256 rate,,,) = dss.vat.ilks(SPARK_ILK);
+        _ensureHeadroom(_divup(take * RAY, rate) * rate);
         (, uint256 artBefore) = dss.vat.urns(SPARK_ILK, sparkVault);
         uint256 daiVowBefore = dss.vat.dai(address(dss.vow));
         uint256 sinVowBefore = dss.vat.sin(address(dss.vow));
@@ -321,7 +404,7 @@ contract SettlementConduitInitTest is DssTest {
         uint256 subProxyBefore = usds.balanceOf(sparkSubProxy);
         uint256 supplyBefore = usds.totalSupply();
 
-        // Prime-to-Core: Spark's debt and Core's surplus rise by the amount, no USDS stays anywhere
+        // Draw: Spark's debt and Core's surplus rise by the amount, no USDS stays anywhere
         vm.prank(operator);
         conduit.exec(inflow);
         (, uint256 artAfter) = dss.vat.urns(SPARK_ILK, sparkVault);
@@ -332,7 +415,7 @@ contract SettlementConduitInitTest is DssTest {
         assertEq(dss.vat.dai(inst.conduit), 0, "conduit dai");
         assertEq(usds.totalSupply(), supplyBefore, "supply");
 
-        // Core-to-Prime: booked as Vow sin, paid to the SubProxy as USDS, surplus untouched
+        // Send: booked as Vow sin, paid to the SubProxy as USDS, surplus untouched
         vm.prank(operator);
         conduit.exec(payout);
         assertEq(usds.balanceOf(sparkSubProxy) - subProxyBefore, pay, "payment");
@@ -340,6 +423,73 @@ contract SettlementConduitInitTest is DssTest {
         assertEq(dss.vat.dai(address(dss.vow)) - daiVowBefore, take * RAY, "surplus after payout");
         assertEq(usds.totalSupply() - supplyBefore, pay, "supply after payout");
         assertEq(dss.vat.dai(inst.conduit), 0, "conduit dai after payout");
+    }
+
+    function testSettlementPreFunded() public {
+        _initSparkPreFunded();
+
+        uint256 take = 1_000_000 * WAD;
+        vm.prank(approver);
+        uint256 inflow = conduit.approve(SPARK_ILK, SettlementConduit.Path.Pull, take, "2026-11", 0);
+        vm.warp(block.timestamp + DELAY);
+
+        // Spark has not moved the amount into its buffer yet
+        uint256 bufferBefore = usds.balanceOf(sparkBuffer);
+        vm.prank(operator);
+        vm.expectRevert();
+        conduit.exec(inflow);
+
+        // Spark's controller moves the amount into the buffer, under Spark's own limits
+        deal(address(usds), sparkBuffer, bufferBefore + take);
+        (, uint256 artBefore) = dss.vat.urns(SPARK_ILK, sparkVault);
+        uint256 daiVowBefore = dss.vat.dai(address(dss.vow));
+        uint256 supplyBefore = usds.totalSupply();
+
+        // Pull: Core's surplus rises by the amount, Spark's debt is untouched and the USDS is burned
+        vm.prank(operator);
+        conduit.exec(inflow);
+        (, uint256 artAfter) = dss.vat.urns(SPARK_ILK, sparkVault);
+        assertEq(artAfter, artBefore, "debt");
+        assertEq(dss.vat.dai(address(dss.vow)) - daiVowBefore, take * RAY, "surplus");
+        assertEq(usds.balanceOf(sparkBuffer), bufferBefore, "buffer");
+        assertEq(supplyBefore - usds.totalSupply(), take, "supply");
+        assertEq(usds.balanceOf(inst.conduit), 0, "conduit usds");
+        assertEq(dss.vat.dai(inst.conduit), 0, "conduit dai");
+    }
+
+    function testRouteMigration() public {
+        // Spark moves from a drawn route to a pre-funded one
+        _initSpark();
+        vm.prank(approver);
+        uint256 pending = conduit.approve(SPARK_ILK, SettlementConduit.Path.Draw, 1, "2026-11", 0);
+        vm.warp(block.timestamp + DELAY);
+
+        // Core files the new paths: the pending draw is no longer executable and is cancelled
+        this._initRoute(_sparkPreFundedRoute());
+        vm.prank(operator);
+        vm.expectRevert("SettlementConduit/route-changed");
+        conduit.exec(pending);
+        vm.prank(approver);
+        conduit.cancel(pending);
+
+        // Spark revokes the obsolete draw role, which Core's change did not touch, and grants the allowance again
+        assertTrue(_canDraw());
+        this._primeRevoke(_sparkPrimeConfig(sparkVault));
+        assertFalse(_canDraw());
+        assertEq(usds.allowance(sparkBuffer, inst.conduit), 0);
+        this._primeInit(_sparkPrimeConfig(address(0)));
+        assertEq(usds.allowance(sparkBuffer, inst.conduit), type(uint256).max);
+
+        // The freed reference is approved again on the new path
+        uint256 take = 1_000_000 * WAD;
+        vm.prank(approver);
+        uint256 inflow = conduit.approve(SPARK_ILK, SettlementConduit.Path.Pull, take, "2026-11", 0);
+        vm.warp(block.timestamp + DELAY);
+        deal(address(usds), sparkBuffer, usds.balanceOf(sparkBuffer) + take);
+        uint256 daiVowBefore = dss.vat.dai(address(dss.vow));
+        vm.prank(operator);
+        conduit.exec(inflow);
+        assertEq(dss.vat.dai(address(dss.vow)) - daiVowBefore, take * RAY);
     }
 
     function testSettlementRecipientOnly() public {
@@ -358,7 +508,7 @@ contract SettlementConduitInitTest is DssTest {
 
         uint256 pay = 77_284 * WAD;
         vm.prank(approver);
-        uint256 id = conduit.approve("KEEL", SettlementConduit.Leg.CoreToPrime, pay, "2026-11", 0);
+        uint256 id = conduit.approve("KEEL", SettlementConduit.Path.Send, pay, "2026-11", 0);
         vm.warp(block.timestamp + DELAY);
         uint256 before = usds.balanceOf(keel);
         vm.prank(operator);
@@ -380,7 +530,7 @@ contract SettlementConduitInitTest is DssTest {
 
         vm.prank(approver);
         vm.expectRevert("SettlementConduit/stopped");
-        conduit.approve(SPARK_ILK, SettlementConduit.Leg.PrimeToCore, 1, "x", 0);
+        conduit.approve(SPARK_ILK, SettlementConduit.Path.Draw, 1, "x", 0);
 
         // Restart is an executive action
         vm.prank(pauseProxy);
