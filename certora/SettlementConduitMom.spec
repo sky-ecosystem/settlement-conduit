@@ -122,37 +122,37 @@ rule stop_boundaries() {
     address anyAddr;
     bytes32 anyIlk;
     SettlementConduit.Path anyPath;
-    SettlementConduit.Leg anyLeg;
+    SettlementConduit.Dir anyDir;
     uint256 anyId;
     bytes32 anyRef;
 
     mathint wardsBefore = conduit.wards[anyAddr];
-    mathint approversBefore = conduit.approvers[anyAddr];
-    mathint operatorsBefore = conduit.operators[anyAddr];
+    mathint canBefore = conduit.can[anyAddr];
+    mathint mayBefore = conduit.may[anyAddr];
     address routeBefore = conduit.routes[anyIlk][anyPath];
-    mathint capBefore = conduit.cap[anyIlk][anyLeg];
-    mathint spentWadBefore = conduit.spent[anyIlk][anyLeg].wad;
-    mathint spentLastBefore = conduit.spent[anyIlk][anyLeg].last;
+    mathint capBefore = conduit.cap[anyIlk][anyDir];
+    mathint spentWadBefore = conduit.spent[anyIlk][anyDir].wad;
+    mathint spentLastBefore = conduit.spent[anyIlk][anyDir].last;
     SettlementConduit.Status statusBefore = conduit.settlements[anyId].status;
-    mathint lookupBefore = conduit.lookup[anyIlk][anyLeg][anyRef];
-    mathint countBefore = conduit.count;
+    mathint lookupBefore = conduit.lookup[anyIlk][anyDir][anyRef];
+    mathint idsBefore = conduit.ids;
     mathint delayBefore = conduit.delay;
-    mathint windowBefore = conduit.window;
+    mathint tauBefore = conduit.tau;
 
     stop(e);
 
     assert conduit.wards[anyAddr] == wardsBefore, "stop changed wards";
-    assert conduit.approvers[anyAddr] == approversBefore, "stop changed approvers";
-    assert conduit.operators[anyAddr] == operatorsBefore, "stop changed operators";
+    assert conduit.can[anyAddr] == canBefore, "stop changed can";
+    assert conduit.may[anyAddr] == mayBefore, "stop changed may";
     assert conduit.routes[anyIlk][anyPath] == routeBefore, "stop changed routes";
-    assert conduit.cap[anyIlk][anyLeg] == capBefore, "stop changed cap";
-    assert conduit.spent[anyIlk][anyLeg].wad == spentWadBefore && conduit.spent[anyIlk][anyLeg].last == spentLastBefore,
+    assert conduit.cap[anyIlk][anyDir] == capBefore, "stop changed cap";
+    assert conduit.spent[anyIlk][anyDir].wad == spentWadBefore && conduit.spent[anyIlk][anyDir].last == spentLastBefore,
         "stop changed spent";
     assert conduit.settlements[anyId].status == statusBefore, "stop changed a settlement";
-    assert conduit.lookup[anyIlk][anyLeg][anyRef] == lookupBefore, "stop changed lookup";
-    assert conduit.count == countBefore, "stop changed count";
+    assert conduit.lookup[anyIlk][anyDir][anyRef] == lookupBefore, "stop changed lookup";
+    assert conduit.ids == idsBefore, "stop changed ids";
     assert conduit.delay == delayBefore, "stop changed delay";
-    assert conduit.window == windowBefore, "stop changed window";
+    assert conduit.tau == tauBefore, "stop changed tau";
 }
 
 rule stop_revert() {

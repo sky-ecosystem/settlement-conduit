@@ -93,7 +93,7 @@ contract SettlementConduitMom {
 
     // --- Governance action without delay ---
 
-    /// @notice Halts approvals and executions on the conduit.
+    /// @notice Halts plotting and execution on the conduit.
     function stop() external auth {
         conduit.file("stopped", 1);
         emit Stop();

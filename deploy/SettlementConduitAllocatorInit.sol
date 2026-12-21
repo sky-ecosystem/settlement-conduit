@@ -48,13 +48,13 @@ interface AllocatorBufferLike {
     function approve(address asset, address spender, uint256 amount) external;
 }
 
-/// @notice Permissions that a Prime's allocation system gives the conduit for Prime-to-Core legs.
+/// @notice Permissions that a counterparty's Allocator system gives the conduit for inflows.
 /// @dev The conduit is looked up in the chainlog and its path for `ilk` must already name `vault` (`Draw`) or
 ///      `buffer` (`Pull`), so the Core executive that files the route runs before this. `role` must be a role of
 ///      `ilk` that nothing else uses: `AllocatorRoles` cannot enumerate members or actions, so an existing role
 ///      would hand its members `draw` access and give the conduit whatever the role already allows.
-struct SettlementConduitPrimeConfig {
-    bytes32 ilk; // The Prime's allocator ilk
+struct SettlementConduitAllocatorConfig {
+    bytes32 ilk; // The counterparty's allocator ilk
     address chainlog; // The Chainlog
     bytes32 conduitKey; // Chainlog key of the conduit, for example "SETTLEMENT_CONDUIT"
     address conduit; // The SettlementConduit; it must match the chainlog entry
@@ -64,26 +64,26 @@ struct SettlementConduitPrimeConfig {
     uint256 allowance; // USDS allowance the buffer grants the conduit
 }
 
-/// @notice Prime-side initialization, executed by the Prime's SubProxy as ilk admin and buffer ward.
+/// @notice Allocator-side initialization, executed by the counterparty's SubProxy as ilk admin and buffer ward.
 /// @dev With a vault the conduit receives a role limited to `draw(uint256)`, never vault ward access. Without one the
-///      Prime only grants the buffer allowance and funds the buffer itself before each execution.
-library SettlementConduitPrimeInit {
+///      counterparty only grants the buffer allowance and funds the buffer itself before each execution.
+library SettlementConduitAllocatorInit {
     /// @notice Grants the conduit what the configured path needs: the draw role with a vault, and the buffer
     ///         allowance in both cases.
-    function init(SettlementConduitPrimeConfig memory cfg) internal {
+    function init(SettlementConduitAllocatorConfig memory cfg) internal {
         require(
             cfg.conduit == ChainlogLike(cfg.chainlog).getAddress(cfg.conduitKey),
-            "SettlementConduitPrimeInit/conduit-mismatch"
+            "SettlementConduitAllocatorInit/conduit-mismatch"
         );
         SettlementConduitLike conduit = SettlementConduitLike(cfg.conduit);
 
         if (cfg.vault != address(0)) {
             AllocatorVaultLike vault = AllocatorVaultLike(cfg.vault);
-            require(vault.ilk() == cfg.ilk, "SettlementConduitPrimeInit/ilk-mismatch");
-            require(vault.buffer() == cfg.buffer, "SettlementConduitPrimeInit/buffer-mismatch");
+            require(vault.ilk() == cfg.ilk, "SettlementConduitAllocatorInit/ilk-mismatch");
+            require(vault.buffer() == cfg.buffer, "SettlementConduitAllocatorInit/buffer-mismatch");
             require(
                 conduit.routes(cfg.ilk, SettlementConduitLike.Path.Draw) == cfg.vault,
-                "SettlementConduitPrimeInit/draw-route-mismatch"
+                "SettlementConduitAllocatorInit/draw-route-mismatch"
             );
             AllocatorRolesLike roles = AllocatorRolesLike(vault.roles());
             roles.setRoleAction(cfg.ilk, cfg.role, cfg.vault, AllocatorVaultLike.draw.selector, true);
@@ -91,16 +91,16 @@ library SettlementConduitPrimeInit {
         } else {
             require(
                 conduit.routes(cfg.ilk, SettlementConduitLike.Path.Pull) == cfg.buffer,
-                "SettlementConduitPrimeInit/pull-route-mismatch"
+                "SettlementConduitAllocatorInit/pull-route-mismatch"
             );
         }
         AllocatorBufferLike(cfg.buffer).approve(conduit.usds(), cfg.conduit, cfg.allowance);
     }
 
     /// @notice Revokes what `init` granted: the draw role, when a vault is set, and the buffer allowance.
-    /// @dev For offboarding, or before moving the Prime to another path. A move from `Draw` to `Pull` is `revoke`
-    ///      with the old configuration followed by `init` with the new one, which grants the allowance again.
-    function revoke(SettlementConduitPrimeConfig memory cfg) internal {
+    /// @dev For offboarding, or before moving the counterparty to another path. A move from `Draw` to `Pull` is
+    ///      `revoke` with the old configuration followed by `init` with the new one, which grants the allowance again.
+    function revoke(SettlementConduitAllocatorConfig memory cfg) internal {
         if (cfg.vault != address(0)) {
             AllocatorRolesLike roles = AllocatorRolesLike(AllocatorVaultLike(cfg.vault).roles());
             roles.setUserRole(cfg.ilk, cfg.conduit, cfg.role, false);
