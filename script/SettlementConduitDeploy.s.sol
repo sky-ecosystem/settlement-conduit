@@ -17,8 +17,8 @@
 pragma solidity 0.8.24;
 
 import {Script, console} from "forge-std/Script.sol";
-import {MCD, DssInstance} from "dss-test/MCD.sol";
 import {ScriptTools} from "dss-test/ScriptTools.sol";
+import {ChainlogAbstract} from "dss-interfaces/dss/ChainlogAbstract.sol";
 
 import {SettlementConduitDeploy} from "../deploy/SettlementConduitDeploy.sol";
 import {SettlementConduitInstance} from "../deploy/SettlementConduitInstance.sol";
@@ -34,18 +34,20 @@ contract SettlementConduitDeployScript is Script {
         // forge-std's DEFAULT_SENDER is what `msg.sender` is when `--sender` was not given
         require(deployer != DEFAULT_SENDER, "SettlementConduitDeployScript/sender-not-set");
 
-        DssInstance memory dss = MCD.loadFromChainlog(CHAINLOG);
-        address pauseProxy = dss.chainlog.getAddress("MCD_PAUSE_PROXY");
-        address usdsJoin = dss.chainlog.getAddress("USDS_JOIN");
+        // Read the three addresses directly: `getAddress` reverts on a missing key, where the `DssInstance` loader
+        // would return zero
+        ChainlogAbstract chainlog = ChainlogAbstract(CHAINLOG);
+        address pauseProxy = chainlog.getAddress("MCD_PAUSE_PROXY");
+        address usdsJoin = chainlog.getAddress("USDS_JOIN");
+        address vow = chainlog.getAddress("MCD_VOW");
 
         console.log("Deployer:        %s", deployer);
         console.log("MCD_PAUSE_PROXY: %s", pauseProxy);
         console.log("USDS_JOIN:       %s", usdsJoin);
-        console.log("MCD_VOW:         %s", address(dss.vow));
+        console.log("MCD_VOW:         %s", vow);
 
         vm.startBroadcast(deployer);
-        SettlementConduitInstance memory inst =
-            SettlementConduitDeploy.deploy(deployer, pauseProxy, usdsJoin, address(dss.vow));
+        SettlementConduitInstance memory inst = SettlementConduitDeploy.deploy(deployer, pauseProxy, usdsJoin, vow);
         vm.stopBroadcast();
 
         console.log("SettlementConduit:    %s", inst.conduit);

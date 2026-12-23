@@ -115,6 +115,46 @@ rule stop() {
     assert conduit.stopped() == 1, "stop did not stop the conduit";
 }
 
+// The Mom is a ward of the conduit, so check that its one action touches nothing but `stopped`
+rule stop_boundaries() {
+    env e;
+
+    address anyAddr;
+    bytes32 anyIlk;
+    SettlementConduit.Path anyPath;
+    SettlementConduit.Dir anyDir;
+    uint256 anyId;
+    bytes32 anyRef;
+
+    mathint wardsBefore = conduit.wards[anyAddr];
+    mathint canBefore = conduit.can[anyAddr];
+    mathint mayBefore = conduit.may[anyAddr];
+    address routeBefore = conduit.routes[anyIlk][anyPath];
+    mathint capBefore = conduit.cap[anyIlk][anyDir];
+    mathint spentWadBefore = conduit.spent[anyIlk][anyDir].wad;
+    mathint spentLastBefore = conduit.spent[anyIlk][anyDir].last;
+    SettlementConduit.Status statusBefore = conduit.settlements[anyId].status;
+    mathint lookupBefore = conduit.lookup[anyIlk][anyDir][anyRef];
+    mathint idsBefore = conduit.ids;
+    mathint delayBefore = conduit.delay;
+    mathint tauBefore = conduit.tau;
+
+    stop(e);
+
+    assert conduit.wards[anyAddr] == wardsBefore, "stop changed wards";
+    assert conduit.can[anyAddr] == canBefore, "stop changed can";
+    assert conduit.may[anyAddr] == mayBefore, "stop changed may";
+    assert conduit.routes[anyIlk][anyPath] == routeBefore, "stop changed routes";
+    assert conduit.cap[anyIlk][anyDir] == capBefore, "stop changed cap";
+    assert conduit.spent[anyIlk][anyDir].wad == spentWadBefore && conduit.spent[anyIlk][anyDir].last == spentLastBefore,
+        "stop changed spent";
+    assert conduit.settlements[anyId].status == statusBefore, "stop changed a settlement";
+    assert conduit.lookup[anyIlk][anyDir][anyRef] == lookupBefore, "stop changed lookup";
+    assert conduit.ids == idsBefore, "stop changed ids";
+    assert conduit.delay == delayBefore, "stop changed delay";
+    assert conduit.tau == tauBefore, "stop changed tau";
+}
+
 rule stop_revert() {
     env e;
 

@@ -15,7 +15,6 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 // SettlementConduit.spec
-// Verified against SettlementConduitHarness, which only adds the two view helpers `routeHash` and `lookupKey`.
 
 using VatMock as vat;
 using UsdsMock as usds;
@@ -25,21 +24,18 @@ using AllocatorVaultMock as vault;
 methods {
     // SettlementConduit
     function wards(address) external returns (uint256) envfree;
-    function approvers(address) external returns (uint256) envfree;
-    function operators(address) external returns (uint256) envfree;
-    function routes(bytes32) external returns (address, address, address) envfree;
-    function cap(bytes32, SettlementConduit.Leg) external returns (uint256) envfree;
-    function spent(bytes32, SettlementConduit.Leg) external returns (uint256, uint256) envfree;
-    function settlements(uint256) external returns (bytes32, SettlementConduit.Leg, SettlementConduit.Status, uint256, uint256, uint256, bytes32, bytes32) envfree;
-    function lookup(bytes32) external returns (uint256) envfree;
-    function count() external returns (uint256) envfree;
+    function can(address) external returns (uint256) envfree;
+    function may(address) external returns (uint256) envfree;
+    function routes(bytes32, SettlementConduit.Path) external returns (address) envfree;
+    function cap(bytes32, SettlementConduit.Dir) external returns (uint256) envfree;
+    function spent(bytes32, SettlementConduit.Dir) external returns (uint256, uint256) envfree;
+    function settlements(uint256) external returns (bytes32, SettlementConduit.Path, SettlementConduit.Status, uint256, uint256, uint256, bytes32, address) envfree;
+    function lookup(bytes32, SettlementConduit.Dir, bytes32) external returns (uint256) envfree;
+    function ids() external returns (uint256) envfree;
     function stopped() external returns (uint256) envfree;
     function delay() external returns (uint256) envfree;
-    function window() external returns (uint256) envfree;
+    function tau() external returns (uint256) envfree;
     function vow() external returns (address) envfree;
-    // Harness helpers
-    function routeHash(bytes32) external returns (bytes32) envfree;
-    function lookupKey(bytes32, SettlementConduit.Leg, bytes32) external returns (bytes32) envfree;
     // Mocks
     function vat.wards(address) external returns (uint256) envfree;
     function vat.can(address, address) external returns (uint256) envfree;
@@ -56,7 +52,7 @@ methods {
     function vault.ilk() external returns (bytes32) envfree;
     function vault.buffer() external returns (address) envfree;
     function vault.drawn() external returns (uint256) envfree;
-    // Calls on a route's vault address resolve to the vault mock
+    // Calls on a `Draw` path's vault address resolve to the vault mock
     function _.ilk() external => DISPATCHER(true);
     function _.buffer() external => DISPATCHER(true);
     function _.draw(uint256) external => DISPATCHER(true);
@@ -66,15 +62,24 @@ definition RAY() returns mathint = 10^27;
 
 definition b32_stopped() returns bytes32 = to_bytes32(0x73746f7070656400000000000000000000000000000000000000000000000000);
 definition b32_delay() returns bytes32 = to_bytes32(0x64656c6179000000000000000000000000000000000000000000000000000000);
-definition b32_window() returns bytes32 = to_bytes32(0x77696e646f770000000000000000000000000000000000000000000000000000);
-definition b32_vault() returns bytes32 = to_bytes32(0x7661756c74000000000000000000000000000000000000000000000000000000);
-definition b32_buffer() returns bytes32 = to_bytes32(0x6275666665720000000000000000000000000000000000000000000000000000);
-definition b32_recipient() returns bytes32 = to_bytes32(0x726563697069656e740000000000000000000000000000000000000000000000);
-definition b32_capPrimeToCore() returns bytes32 = to_bytes32(0x6361705072696d65546f436f7265000000000000000000000000000000000000);
-definition b32_capCoreToPrime() returns bytes32 = to_bytes32(0x636170436f7265546f5072696d65000000000000000000000000000000000000);
+definition b32_tau() returns bytes32 = to_bytes32(0x7461750000000000000000000000000000000000000000000000000000000000);
+definition b32_draw() returns bytes32 = to_bytes32(0x6472617700000000000000000000000000000000000000000000000000000000);
+definition b32_pull() returns bytes32 = to_bytes32(0x70756c6c00000000000000000000000000000000000000000000000000000000);
+definition b32_send() returns bytes32 = to_bytes32(0x73656e6400000000000000000000000000000000000000000000000000000000);
+definition b32_capIn() returns bytes32 = to_bytes32(0x636170496e000000000000000000000000000000000000000000000000000000);
+definition b32_capOut() returns bytes32 = to_bytes32(0x6361704f75740000000000000000000000000000000000000000000000000000);
 
-definition isPendingOrDone(SettlementConduit.Status s) returns bool =
-    s == SettlementConduit.Status.Pending || s == SettlementConduit.Status.Done;
+// Direction of a path: `Send` pays out of Core, the other paths pay into it
+definition dirOf(SettlementConduit.Path p) returns SettlementConduit.Dir =
+    p == SettlementConduit.Path.Send ? SettlementConduit.Dir.Out : SettlementConduit.Dir.In;
+
+// A leg that counts as settled for a `prior` dependency
+definition isSettled(SettlementConduit.Status s) returns bool =
+    s == SettlementConduit.Status.Executed || s == SettlementConduit.Status.Closed;
+
+// A leg that owns its `(ilk, dir, ref)` lookup slot
+definition holdsRef(SettlementConduit.Status s) returns bool =
+    s == SettlementConduit.Status.Plotted || isSettled(s);
 
 // --- Invariants ---
 
@@ -82,82 +87,87 @@ definition isPendingOrDone(SettlementConduit.Status s) returns bool =
 invariant zeroIdUnused()
     currentContract.settlements[0].status == SettlementConduit.Status.None;
 
-// Ids above `count` have never been approved
+// Ids above `ids` have never been plotted
 invariant idsBounded(uint256 id)
-    id > count() => currentContract.settlements[id].status == SettlementConduit.Status.None;
+    id > ids() => currentContract.settlements[id].status == SettlementConduit.Status.None;
 
-// Every approved leg carries a non-zero amount
+// Every plotted leg carries a non-zero amount
 invariant legHasAmount(uint256 id)
     currentContract.settlements[id].status != SettlementConduit.Status.None => currentContract.settlements[id].wad > 0;
 
-// A pending or done leg owns the lookup slot of its `(ilk, leg, ref)`, so the same obligation cannot be approved twice
+// Every plotted or executed leg was bound to a configured path; a leg that `close` records may name a disabled one
+invariant legHasTarget(uint256 id)
+    (currentContract.settlements[id].status == SettlementConduit.Status.Plotted ||
+     currentContract.settlements[id].status == SettlementConduit.Status.Executed) =>
+        currentContract.settlements[id].target != 0;
+
+// A plotted, executed or closed leg owns the lookup slot of its `(ilk, dir, ref)`, so the same obligation cannot be
+// plotted twice, whichever path of the direction it took
 invariant lookupPointsToLeg(uint256 id)
-    isPendingOrDone(currentContract.settlements[id].status) =>
-        lookup(lookupKey(
+    holdsRef(currentContract.settlements[id].status) =>
+        lookup(
             currentContract.settlements[id].ilk,
-            currentContract.settlements[id].leg,
+            dirOf(currentContract.settlements[id].path),
             currentContract.settlements[id].ref
-        )) == id
+        ) == id
     {
         preserved {
             requireInvariant zeroIdUnused();
         }
-        preserved cancel(uint256 other) with (env e) {
+        preserved drop(uint256 other) with (env e) {
             requireInvariant lookupPointsToLeg(other);
         }
     }
 
-// A non-zero lookup slot points at a pending or done leg with exactly that `(ilk, leg, ref)`
-invariant lookupIsBacked(bytes32 ilk, SettlementConduit.Leg leg, bytes32 ref)
-    lookup(lookupKey(ilk, leg, ref)) != 0 => (
-        isPendingOrDone(currentContract.settlements[lookup(lookupKey(ilk, leg, ref))].status) &&
-        currentContract.settlements[lookup(lookupKey(ilk, leg, ref))].ilk == ilk &&
-        currentContract.settlements[lookup(lookupKey(ilk, leg, ref))].leg == leg &&
-        currentContract.settlements[lookup(lookupKey(ilk, leg, ref))].ref == ref
+// A non-zero lookup slot points at a plotted, executed or closed leg with exactly that `(ilk, dir, ref)`
+invariant lookupIsBacked(bytes32 ilk, SettlementConduit.Dir dir, bytes32 ref)
+    lookup(ilk, dir, ref) != 0 => (
+        holdsRef(currentContract.settlements[lookup(ilk, dir, ref)].status) &&
+        currentContract.settlements[lookup(ilk, dir, ref)].ilk == ilk &&
+        dirOf(currentContract.settlements[lookup(ilk, dir, ref)].path) == dir &&
+        currentContract.settlements[lookup(ilk, dir, ref)].ref == ref
     )
     {
-        preserved approve(bytes32 ilk_, SettlementConduit.Leg leg_, uint256 wad_, bytes32 ref_, uint256 prior_) with (env e) {
-            requireInvariant idsBounded(lookup(lookupKey(ilk, leg, ref)));
+        preserved plot(bytes32 ilk_, SettlementConduit.Path path_, uint256 wad_, bytes32 ref_, uint256 prior_) with (env e) {
+            requireInvariant idsBounded(lookup(ilk, dir, ref));
+        }
+        preserved close(bytes32 ilk_, SettlementConduit.Path path_, uint256 wad_, bytes32 ref_) with (env e) {
+            requireInvariant idsBounded(lookup(ilk, dir, ref));
         }
     }
-
-// A route with a vault pulls from the vault's own buffer, so a drawn amount is always pulled from where it was minted
-invariant bufferFollowsVault(bytes32 ilk)
-    currentContract.routes[ilk].vault != 0 => currentContract.routes[ilk].buffer == vault.buffer();
 
 // --- Entry points and storage ---
 
 rule entrypoints(method f) {
     assert f.selector == sig:rely(address).selector ||
         f.selector == sig:deny(address).selector ||
-        f.selector == sig:addApprover(address).selector ||
-        f.selector == sig:removeApprover(address).selector ||
-        f.selector == sig:addOperator(address).selector ||
-        f.selector == sig:removeOperator(address).selector ||
+        f.selector == sig:hope(address).selector ||
+        f.selector == sig:nope(address).selector ||
+        f.selector == sig:mate(address).selector ||
+        f.selector == sig:hate(address).selector ||
         f.selector == sig:file(bytes32,uint256).selector ||
         f.selector == sig:file(bytes32,bytes32,address).selector ||
         f.selector == sig:file(bytes32,bytes32,uint256).selector ||
-        f.selector == sig:approve(bytes32,SettlementConduit.Leg,uint256,bytes32,uint256).selector ||
-        f.selector == sig:cancel(uint256).selector ||
+        f.selector == sig:plot(bytes32,SettlementConduit.Path,uint256,bytes32,uint256).selector ||
+        f.selector == sig:drop(uint256).selector ||
+        f.selector == sig:close(bytes32,SettlementConduit.Path,uint256,bytes32).selector ||
         f.selector == sig:exec(uint256).selector ||
         f.selector == sig:wards(address).selector ||
-        f.selector == sig:approvers(address).selector ||
-        f.selector == sig:operators(address).selector ||
-        f.selector == sig:routes(bytes32).selector ||
-        f.selector == sig:cap(bytes32,SettlementConduit.Leg).selector ||
-        f.selector == sig:spent(bytes32,SettlementConduit.Leg).selector ||
+        f.selector == sig:can(address).selector ||
+        f.selector == sig:may(address).selector ||
+        f.selector == sig:routes(bytes32,SettlementConduit.Path).selector ||
+        f.selector == sig:cap(bytes32,SettlementConduit.Dir).selector ||
+        f.selector == sig:spent(bytes32,SettlementConduit.Dir).selector ||
         f.selector == sig:settlements(uint256).selector ||
-        f.selector == sig:lookup(bytes32).selector ||
-        f.selector == sig:count().selector ||
+        f.selector == sig:lookup(bytes32,SettlementConduit.Dir,bytes32).selector ||
+        f.selector == sig:ids().selector ||
         f.selector == sig:stopped().selector ||
         f.selector == sig:delay().selector ||
-        f.selector == sig:window().selector ||
+        f.selector == sig:tau().selector ||
         f.selector == sig:vat().selector ||
         f.selector == sig:usdsJoin().selector ||
         f.selector == sig:usds().selector ||
-        f.selector == sig:vow().selector ||
-        f.selector == sig:routeHash(bytes32).selector ||
-        f.selector == sig:lookupKey(bytes32,SettlementConduit.Leg,bytes32).selector,
+        f.selector == sig:vow().selector,
         "Invalid entrypoint";
 }
 
@@ -167,59 +177,58 @@ rule storage_affected(method f) {
 
     address anyAddr;
     bytes32 anyIlk;
-    SettlementConduit.Leg anyLeg;
+    SettlementConduit.Path anyPath;
+    SettlementConduit.Dir anyDir;
     uint256 anyId;
-    bytes32 anyKey;
+    bytes32 anyRef;
 
     mathint wardsBefore = wards(anyAddr);
-    mathint approversBefore = approvers(anyAddr);
-    mathint operatorsBefore = operators(anyAddr);
-    address vaultBefore; address bufferBefore; address recipientBefore;
-    vaultBefore, bufferBefore, recipientBefore = routes(anyIlk);
-    mathint capBefore = cap(anyIlk, anyLeg);
+    mathint canBefore = can(anyAddr);
+    mathint mayBefore = may(anyAddr);
+    address routeBefore = routes(anyIlk, anyPath);
+    mathint capBefore = cap(anyIlk, anyDir);
     uint256 spentWadBefore; uint256 spentLastBefore;
-    spentWadBefore, spentLastBefore = spent(anyIlk, anyLeg);
-    bytes32 ilkBefore; SettlementConduit.Leg legBefore; SettlementConduit.Status statusBefore;
-    uint256 wadBefore; uint256 etaBefore; uint256 priorBefore; bytes32 refBefore; bytes32 routeBefore;
-    ilkBefore, legBefore, statusBefore, wadBefore, etaBefore, priorBefore, refBefore, routeBefore = settlements(anyId);
-    mathint lookupBefore = lookup(anyKey);
-    mathint countBefore = count();
+    spentWadBefore, spentLastBefore = spent(anyIlk, anyDir);
+    bytes32 ilkBefore; SettlementConduit.Path pathBefore; SettlementConduit.Status statusBefore;
+    uint256 wadBefore; uint256 etaBefore; uint256 priorBefore; bytes32 refBefore; address targetBefore;
+    ilkBefore, pathBefore, statusBefore, wadBefore, etaBefore, priorBefore, refBefore, targetBefore = settlements(anyId);
+    mathint lookupBefore = lookup(anyIlk, anyDir, anyRef);
+    mathint idsBefore = ids();
     mathint stoppedBefore = stopped();
     mathint delayBefore = delay();
-    mathint windowBefore = window();
+    mathint tauBefore = tau();
 
     calldataarg args;
     f(e, args);
 
     mathint wardsAfter = wards(anyAddr);
-    mathint approversAfter = approvers(anyAddr);
-    mathint operatorsAfter = operators(anyAddr);
-    address vaultAfter; address bufferAfter; address recipientAfter;
-    vaultAfter, bufferAfter, recipientAfter = routes(anyIlk);
-    mathint capAfter = cap(anyIlk, anyLeg);
+    mathint canAfter = can(anyAddr);
+    mathint mayAfter = may(anyAddr);
+    address routeAfter = routes(anyIlk, anyPath);
+    mathint capAfter = cap(anyIlk, anyDir);
     uint256 spentWadAfter; uint256 spentLastAfter;
-    spentWadAfter, spentLastAfter = spent(anyIlk, anyLeg);
-    bytes32 ilkAfter; SettlementConduit.Leg legAfter; SettlementConduit.Status statusAfter;
-    uint256 wadAfter; uint256 etaAfter; uint256 priorAfter; bytes32 refAfter; bytes32 routeAfter;
-    ilkAfter, legAfter, statusAfter, wadAfter, etaAfter, priorAfter, refAfter, routeAfter = settlements(anyId);
-    mathint lookupAfter = lookup(anyKey);
-    mathint countAfter = count();
+    spentWadAfter, spentLastAfter = spent(anyIlk, anyDir);
+    bytes32 ilkAfter; SettlementConduit.Path pathAfter; SettlementConduit.Status statusAfter;
+    uint256 wadAfter; uint256 etaAfter; uint256 priorAfter; bytes32 refAfter; address targetAfter;
+    ilkAfter, pathAfter, statusAfter, wadAfter, etaAfter, priorAfter, refAfter, targetAfter = settlements(anyId);
+    mathint lookupAfter = lookup(anyIlk, anyDir, anyRef);
+    mathint idsAfter = ids();
     mathint stoppedAfter = stopped();
     mathint delayAfter = delay();
-    mathint windowAfter = window();
+    mathint tauAfter = tau();
 
     assert wardsAfter != wardsBefore =>
         f.selector == sig:rely(address).selector || f.selector == sig:deny(address).selector,
         "wards[x] changed in an unexpected function";
-    assert approversAfter != approversBefore =>
-        f.selector == sig:addApprover(address).selector || f.selector == sig:removeApprover(address).selector,
-        "approvers[x] changed in an unexpected function";
-    assert operatorsAfter != operatorsBefore =>
-        f.selector == sig:addOperator(address).selector || f.selector == sig:removeOperator(address).selector,
-        "operators[x] changed in an unexpected function";
-    assert vaultAfter != vaultBefore || bufferAfter != bufferBefore || recipientAfter != recipientBefore =>
+    assert canAfter != canBefore =>
+        f.selector == sig:hope(address).selector || f.selector == sig:nope(address).selector,
+        "can[x] changed in an unexpected function";
+    assert mayAfter != mayBefore =>
+        f.selector == sig:mate(address).selector || f.selector == sig:hate(address).selector,
+        "may[x] changed in an unexpected function";
+    assert routeAfter != routeBefore =>
         f.selector == sig:file(bytes32,bytes32,address).selector,
-        "routes[x] changed in an unexpected function";
+        "routes[x][y] changed in an unexpected function";
     assert capAfter != capBefore =>
         f.selector == sig:file(bytes32,bytes32,uint256).selector,
         "cap[x][y] changed in an unexpected function";
@@ -227,24 +236,28 @@ rule storage_affected(method f) {
         f.selector == sig:exec(uint256).selector,
         "spent[x][y] changed in an unexpected function";
     assert statusAfter != statusBefore =>
-        f.selector == sig:approve(bytes32,SettlementConduit.Leg,uint256,bytes32,uint256).selector ||
-        f.selector == sig:cancel(uint256).selector ||
+        f.selector == sig:plot(bytes32,SettlementConduit.Path,uint256,bytes32,uint256).selector ||
+        f.selector == sig:drop(uint256).selector ||
+        f.selector == sig:close(bytes32,SettlementConduit.Path,uint256,bytes32).selector ||
         f.selector == sig:exec(uint256).selector,
         "settlements[x].status changed in an unexpected function";
-    assert ilkAfter != ilkBefore || legAfter != legBefore || wadAfter != wadBefore || etaAfter != etaBefore ||
-        priorAfter != priorBefore || refAfter != refBefore || routeAfter != routeBefore =>
-        f.selector == sig:approve(bytes32,SettlementConduit.Leg,uint256,bytes32,uint256).selector,
+    assert ilkAfter != ilkBefore || pathAfter != pathBefore || wadAfter != wadBefore || etaAfter != etaBefore ||
+        priorAfter != priorBefore || refAfter != refBefore || targetAfter != targetBefore =>
+        f.selector == sig:plot(bytes32,SettlementConduit.Path,uint256,bytes32,uint256).selector ||
+        f.selector == sig:close(bytes32,SettlementConduit.Path,uint256,bytes32).selector,
         "settlements[x] changed in an unexpected function";
     assert lookupAfter != lookupBefore =>
-        f.selector == sig:approve(bytes32,SettlementConduit.Leg,uint256,bytes32,uint256).selector ||
-        f.selector == sig:cancel(uint256).selector,
-        "lookup[x] changed in an unexpected function";
-    assert countAfter != countBefore =>
-        f.selector == sig:approve(bytes32,SettlementConduit.Leg,uint256,bytes32,uint256).selector,
-        "count changed in an unexpected function";
-    assert stoppedAfter != stoppedBefore || delayAfter != delayBefore || windowAfter != windowBefore =>
+        f.selector == sig:plot(bytes32,SettlementConduit.Path,uint256,bytes32,uint256).selector ||
+        f.selector == sig:drop(uint256).selector ||
+        f.selector == sig:close(bytes32,SettlementConduit.Path,uint256,bytes32).selector,
+        "lookup[x][y][z] changed in an unexpected function";
+    assert idsAfter != idsBefore =>
+        f.selector == sig:plot(bytes32,SettlementConduit.Path,uint256,bytes32,uint256).selector ||
+        f.selector == sig:close(bytes32,SettlementConduit.Path,uint256,bytes32).selector,
+        "ids changed in an unexpected function";
+    assert stoppedAfter != stoppedBefore || delayAfter != delayBefore || tauAfter != tauBefore =>
         f.selector == sig:file(bytes32,uint256).selector,
-        "stopped, delay or window changed in an unexpected function";
+        "stopped, delay or tau changed in an unexpected function";
 }
 
 // --- Administration ---
@@ -303,112 +316,112 @@ rule deny_revert(address usr) {
     assert lastReverted <=> revert1 || revert2, "deny revert rules failed";
 }
 
-rule addApprover(address usr) {
+rule hope(address usr) {
     env e;
 
     address other;
     require other != usr;
 
-    mathint approversOtherBefore = approvers(other);
+    mathint canOtherBefore = can(other);
 
-    addApprover(e, usr);
+    hope(e, usr);
 
-    assert approvers(usr) == 1, "addApprover did not set approvers[usr]";
-    assert approvers(other) == approversOtherBefore, "addApprover unexpectedly changed other approvers[x]";
+    assert can(usr) == 1, "hope did not set can[usr]";
+    assert can(other) == canOtherBefore, "hope unexpectedly changed other can[x]";
 }
 
-rule addApprover_revert(address usr) {
+rule hope_revert(address usr) {
     env e;
 
     mathint wardsSender = wards(e.msg.sender);
 
-    addApprover@withrevert(e, usr);
+    hope@withrevert(e, usr);
 
     bool revert1 = e.msg.value > 0;
     bool revert2 = wardsSender != 1;
 
-    assert lastReverted <=> revert1 || revert2, "addApprover revert rules failed";
+    assert lastReverted <=> revert1 || revert2, "hope revert rules failed";
 }
 
-rule removeApprover(address usr) {
+rule nope(address usr) {
     env e;
 
     address other;
     require other != usr;
 
-    mathint approversOtherBefore = approvers(other);
+    mathint canOtherBefore = can(other);
 
-    removeApprover(e, usr);
+    nope(e, usr);
 
-    assert approvers(usr) == 0, "removeApprover did not set approvers[usr]";
-    assert approvers(other) == approversOtherBefore, "removeApprover unexpectedly changed other approvers[x]";
+    assert can(usr) == 0, "nope did not set can[usr]";
+    assert can(other) == canOtherBefore, "nope unexpectedly changed other can[x]";
 }
 
-rule removeApprover_revert(address usr) {
+rule nope_revert(address usr) {
     env e;
 
     mathint wardsSender = wards(e.msg.sender);
 
-    removeApprover@withrevert(e, usr);
+    nope@withrevert(e, usr);
 
     bool revert1 = e.msg.value > 0;
     bool revert2 = wardsSender != 1;
 
-    assert lastReverted <=> revert1 || revert2, "removeApprover revert rules failed";
+    assert lastReverted <=> revert1 || revert2, "nope revert rules failed";
 }
 
-rule addOperator(address usr) {
+rule mate(address usr) {
     env e;
 
     address other;
     require other != usr;
 
-    mathint operatorsOtherBefore = operators(other);
+    mathint mayOtherBefore = may(other);
 
-    addOperator(e, usr);
+    mate(e, usr);
 
-    assert operators(usr) == 1, "addOperator did not set operators[usr]";
-    assert operators(other) == operatorsOtherBefore, "addOperator unexpectedly changed other operators[x]";
+    assert may(usr) == 1, "mate did not set may[usr]";
+    assert may(other) == mayOtherBefore, "mate unexpectedly changed other may[x]";
 }
 
-rule addOperator_revert(address usr) {
+rule mate_revert(address usr) {
     env e;
 
     mathint wardsSender = wards(e.msg.sender);
 
-    addOperator@withrevert(e, usr);
+    mate@withrevert(e, usr);
 
     bool revert1 = e.msg.value > 0;
     bool revert2 = wardsSender != 1;
 
-    assert lastReverted <=> revert1 || revert2, "addOperator revert rules failed";
+    assert lastReverted <=> revert1 || revert2, "mate revert rules failed";
 }
 
-rule removeOperator(address usr) {
+rule hate(address usr) {
     env e;
 
     address other;
     require other != usr;
 
-    mathint operatorsOtherBefore = operators(other);
+    mathint mayOtherBefore = may(other);
 
-    removeOperator(e, usr);
+    hate(e, usr);
 
-    assert operators(usr) == 0, "removeOperator did not set operators[usr]";
-    assert operators(other) == operatorsOtherBefore, "removeOperator unexpectedly changed other operators[x]";
+    assert may(usr) == 0, "hate did not set may[usr]";
+    assert may(other) == mayOtherBefore, "hate unexpectedly changed other may[x]";
 }
 
-rule removeOperator_revert(address usr) {
+rule hate_revert(address usr) {
     env e;
 
     mathint wardsSender = wards(e.msg.sender);
 
-    removeOperator@withrevert(e, usr);
+    hate@withrevert(e, usr);
 
     bool revert1 = e.msg.value > 0;
     bool revert2 = wardsSender != 1;
 
-    assert lastReverted <=> revert1 || revert2, "removeOperator revert rules failed";
+    assert lastReverted <=> revert1 || revert2, "hate revert rules failed";
 }
 
 rule file_uint(bytes32 what, uint256 data) {
@@ -416,16 +429,16 @@ rule file_uint(bytes32 what, uint256 data) {
 
     mathint stoppedBefore = stopped();
     mathint delayBefore = delay();
-    mathint windowBefore = window();
+    mathint tauBefore = tau();
 
     file(e, what, data);
 
-    assert what == b32_stopped() => stopped() == data && delay() == delayBefore && window() == windowBefore,
+    assert what == b32_stopped() => stopped() == data && delay() == delayBefore && tau() == tauBefore,
         "file did not set stopped alone";
-    assert what == b32_delay() => delay() == data && stopped() == stoppedBefore && window() == windowBefore,
+    assert what == b32_delay() => delay() == data && stopped() == stoppedBefore && tau() == tauBefore,
         "file did not set delay alone";
-    assert what == b32_window() => window() == data && stopped() == stoppedBefore && delay() == delayBefore,
-        "file did not set window alone";
+    assert what == b32_tau() => tau() == data && stopped() == stoppedBefore && delay() == delayBefore,
+        "file did not set tau alone";
 }
 
 rule file_uint_revert(bytes32 what, uint256 data) {
@@ -437,7 +450,7 @@ rule file_uint_revert(bytes32 what, uint256 data) {
 
     bool revert1 = e.msg.value > 0;
     bool revert2 = wardsSender != 1;
-    bool revert3 = what != b32_stopped() && what != b32_delay() && what != b32_window();
+    bool revert3 = what != b32_stopped() && what != b32_delay() && what != b32_tau();
 
     assert lastReverted <=> revert1 || revert2 || revert3, "file revert rules failed";
 }
@@ -446,52 +459,43 @@ rule file_ilk_address(bytes32 ilk, bytes32 what, address data) {
     env e;
 
     bytes32 otherIlk;
+    SettlementConduit.Path otherPath;
     require otherIlk != ilk;
 
-    address vaultBefore; address bufferBefore; address recipientBefore;
-    vaultBefore, bufferBefore, recipientBefore = routes(ilk);
-    address otherVaultBefore; address otherBufferBefore; address otherRecipientBefore;
-    otherVaultBefore, otherBufferBefore, otherRecipientBefore = routes(otherIlk);
-    address mockBuffer = vault.buffer();
+    address drawBefore = routes(ilk, SettlementConduit.Path.Draw);
+    address pullBefore = routes(ilk, SettlementConduit.Path.Pull);
+    address sendBefore = routes(ilk, SettlementConduit.Path.Send);
+    address otherBefore = routes(otherIlk, otherPath);
 
     file(e, ilk, what, data);
 
-    address vaultAfter; address bufferAfter; address recipientAfter;
-    vaultAfter, bufferAfter, recipientAfter = routes(ilk);
-    address otherVaultAfter; address otherBufferAfter; address otherRecipientAfter;
-    otherVaultAfter, otherBufferAfter, otherRecipientAfter = routes(otherIlk);
+    address drawAfter = routes(ilk, SettlementConduit.Path.Draw);
+    address pullAfter = routes(ilk, SettlementConduit.Path.Pull);
+    address sendAfter = routes(ilk, SettlementConduit.Path.Send);
 
-    assert what == b32_vault() => vaultAfter == data && recipientAfter == recipientBefore,
-        "file did not set vault alone";
-    assert what == b32_vault() && data != 0 => bufferAfter == mockBuffer,
-        "file did not read the buffer from the vault";
-    assert what == b32_vault() && data == 0 => bufferAfter == 0,
-        "file did not clear the buffer with the vault";
-    assert what == b32_buffer() => bufferAfter == data && vaultAfter == vaultBefore && recipientAfter == recipientBefore,
-        "file did not set buffer alone";
-    assert what == b32_recipient() => recipientAfter == data && vaultAfter == vaultBefore && bufferAfter == bufferBefore,
-        "file did not set recipient alone";
-    assert otherVaultAfter == otherVaultBefore && otherBufferAfter == otherBufferBefore && otherRecipientAfter == otherRecipientBefore,
-        "file unexpectedly changed another route";
+    assert what == b32_draw() => drawAfter == data && pullAfter == pullBefore && sendAfter == sendBefore,
+        "file did not set the draw path alone";
+    assert what == b32_pull() => pullAfter == data && drawAfter == drawBefore && sendAfter == sendBefore,
+        "file did not set the pull path alone";
+    assert what == b32_send() => sendAfter == data && drawAfter == drawBefore && pullAfter == pullBefore,
+        "file did not set the send path alone";
+    assert routes(otherIlk, otherPath) == otherBefore, "file unexpectedly changed another ilk's path";
 }
 
 rule file_ilk_address_revert(bytes32 ilk, bytes32 what, address data) {
     env e;
 
     mathint wardsSender = wards(e.msg.sender);
-    address vaultBefore; address bufferBefore; address recipientBefore;
-    vaultBefore, bufferBefore, recipientBefore = routes(ilk);
-    bytes32 mockIlk = vault.ilk();
+    bytes32 vaultIlk = vault.ilk();
 
     file@withrevert(e, ilk, what, data);
 
     bool revert1 = e.msg.value > 0;
     bool revert2 = wardsSender != 1;
-    bool revert3 = what == b32_vault() && data != 0 && mockIlk != ilk;
-    bool revert4 = what == b32_buffer() && vaultBefore != 0;
-    bool revert5 = what != b32_vault() && what != b32_buffer() && what != b32_recipient();
+    bool revert3 = what == b32_draw() && data != 0 && vaultIlk != ilk;
+    bool revert4 = what != b32_draw() && what != b32_pull() && what != b32_send();
 
-    assert lastReverted <=> revert1 || revert2 || revert3 || revert4 || revert5, "file revert rules failed";
+    assert lastReverted <=> revert1 || revert2 || revert3 || revert4, "file revert rules failed";
 }
 
 rule file_ilk_uint(bytes32 ilk, bytes32 what, uint256 data) {
@@ -500,23 +504,23 @@ rule file_ilk_uint(bytes32 ilk, bytes32 what, uint256 data) {
     bytes32 otherIlk;
     require otherIlk != ilk;
 
-    mathint capPrimeToCoreBefore = cap(ilk, SettlementConduit.Leg.PrimeToCore);
-    mathint capCoreToPrimeBefore = cap(ilk, SettlementConduit.Leg.CoreToPrime);
-    mathint otherCapPrimeToCoreBefore = cap(otherIlk, SettlementConduit.Leg.PrimeToCore);
-    mathint otherCapCoreToPrimeBefore = cap(otherIlk, SettlementConduit.Leg.CoreToPrime);
+    mathint capInBefore = cap(ilk, SettlementConduit.Dir.In);
+    mathint capOutBefore = cap(ilk, SettlementConduit.Dir.Out);
+    mathint otherCapInBefore = cap(otherIlk, SettlementConduit.Dir.In);
+    mathint otherCapOutBefore = cap(otherIlk, SettlementConduit.Dir.Out);
 
     file(e, ilk, what, data);
 
-    assert what == b32_capPrimeToCore() =>
-        cap(ilk, SettlementConduit.Leg.PrimeToCore) == data &&
-        cap(ilk, SettlementConduit.Leg.CoreToPrime) == capCoreToPrimeBefore,
-        "file did not set capPrimeToCore alone";
-    assert what == b32_capCoreToPrime() =>
-        cap(ilk, SettlementConduit.Leg.CoreToPrime) == data &&
-        cap(ilk, SettlementConduit.Leg.PrimeToCore) == capPrimeToCoreBefore,
-        "file did not set capCoreToPrime alone";
-    assert cap(otherIlk, SettlementConduit.Leg.PrimeToCore) == otherCapPrimeToCoreBefore &&
-        cap(otherIlk, SettlementConduit.Leg.CoreToPrime) == otherCapCoreToPrimeBefore,
+    assert what == b32_capIn() =>
+        cap(ilk, SettlementConduit.Dir.In) == data &&
+        cap(ilk, SettlementConduit.Dir.Out) == capOutBefore,
+        "file did not set capIn alone";
+    assert what == b32_capOut() =>
+        cap(ilk, SettlementConduit.Dir.Out) == data &&
+        cap(ilk, SettlementConduit.Dir.In) == capInBefore,
+        "file did not set capOut alone";
+    assert cap(otherIlk, SettlementConduit.Dir.In) == otherCapInBefore &&
+        cap(otherIlk, SettlementConduit.Dir.Out) == otherCapOutBefore,
         "file unexpectedly changed another cap";
 }
 
@@ -529,204 +533,276 @@ rule file_ilk_uint_revert(bytes32 ilk, bytes32 what, uint256 data) {
 
     bool revert1 = e.msg.value > 0;
     bool revert2 = wardsSender != 1;
-    bool revert3 = what != b32_capPrimeToCore() && what != b32_capCoreToPrime();
+    bool revert3 = what != b32_capIn() && what != b32_capOut();
 
     assert lastReverted <=> revert1 || revert2 || revert3, "file revert rules failed";
 }
 
-// --- Approval ---
+// --- Plotting ---
 
-rule approve(bytes32 ilk, SettlementConduit.Leg leg, uint256 wad, bytes32 ref, uint256 prior) {
+rule plot(bytes32 ilk, SettlementConduit.Path path, uint256 wad, bytes32 ref, uint256 prior) {
     env e;
 
-    mathint countBefore = count();
+    mathint idsBefore = ids();
     mathint delayBefore = delay();
-    bytes32 routeBefore = routeHash(ilk);
-    bytes32 key = lookupKey(ilk, leg, ref);
+    address targetBefore = routes(ilk, path);
+    SettlementConduit.Dir dir = dirOf(path);
 
     uint256 otherId;
-    require otherId != countBefore + 1;
-    bytes32 otherKey;
-    require otherKey != key;
-    mathint lookupOtherBefore = lookup(otherKey);
-    bytes32 otherIlkBefore; SettlementConduit.Leg otherLegBefore; SettlementConduit.Status otherStatusBefore;
-    uint256 otherWadBefore; uint256 otherEtaBefore; uint256 otherPriorBefore; bytes32 otherRefBefore; bytes32 otherRouteBefore;
-    otherIlkBefore, otherLegBefore, otherStatusBefore, otherWadBefore, otherEtaBefore, otherPriorBefore, otherRefBefore, otherRouteBefore = settlements(otherId);
+    require otherId != idsBefore + 1;
+    bytes32 otherIlk; SettlementConduit.Dir otherDir; bytes32 otherRef;
+    require otherIlk != ilk || otherDir != dir || otherRef != ref;
+    mathint lookupOtherBefore = lookup(otherIlk, otherDir, otherRef);
+    bytes32 otherIlkBefore; SettlementConduit.Path otherPathBefore; SettlementConduit.Status otherStatusBefore;
+    uint256 otherWadBefore; uint256 otherEtaBefore; uint256 otherPriorBefore; bytes32 otherRefBefore; address otherTargetBefore;
+    otherIlkBefore, otherPathBefore, otherStatusBefore, otherWadBefore, otherEtaBefore, otherPriorBefore, otherRefBefore, otherTargetBefore = settlements(otherId);
 
-    uint256 id = approve(e, ilk, leg, wad, ref, prior);
+    uint256 id = plot(e, ilk, path, wad, ref, prior);
 
-    bytes32 ilkAfter; SettlementConduit.Leg legAfter; SettlementConduit.Status statusAfter;
-    uint256 wadAfter; uint256 etaAfter; uint256 priorAfter; bytes32 refAfter; bytes32 routeAfter;
-    ilkAfter, legAfter, statusAfter, wadAfter, etaAfter, priorAfter, refAfter, routeAfter = settlements(id);
-    bytes32 otherIlkAfter; SettlementConduit.Leg otherLegAfter; SettlementConduit.Status otherStatusAfter;
-    uint256 otherWadAfter; uint256 otherEtaAfter; uint256 otherPriorAfter; bytes32 otherRefAfter; bytes32 otherRouteAfter;
-    otherIlkAfter, otherLegAfter, otherStatusAfter, otherWadAfter, otherEtaAfter, otherPriorAfter, otherRefAfter, otherRouteAfter = settlements(otherId);
+    bytes32 ilkAfter; SettlementConduit.Path pathAfter; SettlementConduit.Status statusAfter;
+    uint256 wadAfter; uint256 etaAfter; uint256 priorAfter; bytes32 refAfter; address targetAfter;
+    ilkAfter, pathAfter, statusAfter, wadAfter, etaAfter, priorAfter, refAfter, targetAfter = settlements(id);
+    bytes32 otherIlkAfter; SettlementConduit.Path otherPathAfter; SettlementConduit.Status otherStatusAfter;
+    uint256 otherWadAfter; uint256 otherEtaAfter; uint256 otherPriorAfter; bytes32 otherRefAfter; address otherTargetAfter;
+    otherIlkAfter, otherPathAfter, otherStatusAfter, otherWadAfter, otherEtaAfter, otherPriorAfter, otherRefAfter, otherTargetAfter = settlements(otherId);
 
-    assert id == countBefore + 1, "approve did not return the next id";
-    assert count() == countBefore + 1, "approve did not increment count";
-    assert lookup(key) == id, "approve did not register the lookup key";
-    assert lookup(otherKey) == lookupOtherBefore, "approve unexpectedly changed another lookup key";
-    assert ilkAfter == ilk, "approve did not store ilk";
-    assert legAfter == leg, "approve did not store leg";
-    assert statusAfter == SettlementConduit.Status.Pending, "approve did not set the leg pending";
-    assert wadAfter == wad, "approve did not store wad";
-    assert etaAfter == e.block.timestamp + delayBefore, "approve did not set eta to now plus delay";
-    assert priorAfter == prior, "approve did not store prior";
-    assert refAfter == ref, "approve did not store ref";
-    assert routeAfter == routeBefore, "approve did not bind the current route";
-    assert otherIlkAfter == otherIlkBefore && otherLegAfter == otherLegBefore && otherStatusAfter == otherStatusBefore &&
+    assert id == idsBefore + 1, "plot did not return the next id";
+    assert ids() == idsBefore + 1, "plot did not increment ids";
+    assert lookup(ilk, dir, ref) == id, "plot did not register the reference";
+    assert lookup(otherIlk, otherDir, otherRef) == lookupOtherBefore, "plot unexpectedly changed another reference";
+    assert ilkAfter == ilk, "plot did not store ilk";
+    assert pathAfter == path, "plot did not store path";
+    assert statusAfter == SettlementConduit.Status.Plotted, "plot did not set the leg plotted";
+    assert wadAfter == wad, "plot did not store wad";
+    assert etaAfter == e.block.timestamp + delayBefore, "plot did not set eta to now plus delay";
+    assert priorAfter == prior, "plot did not store prior";
+    assert refAfter == ref, "plot did not store ref";
+    assert targetAfter == targetBefore, "plot did not bind the path's current address";
+    assert otherIlkAfter == otherIlkBefore && otherPathAfter == otherPathBefore && otherStatusAfter == otherStatusBefore &&
         otherWadAfter == otherWadBefore && otherEtaAfter == otherEtaBefore && otherPriorAfter == otherPriorBefore &&
-        otherRefAfter == otherRefBefore && otherRouteAfter == otherRouteBefore,
-        "approve unexpectedly changed another leg";
+        otherRefAfter == otherRefBefore && otherTargetAfter == otherTargetBefore,
+        "plot unexpectedly changed another leg";
 }
 
-rule approve_revert(bytes32 ilk, SettlementConduit.Leg leg, uint256 wad, bytes32 ref, uint256 prior) {
+rule plot_revert(bytes32 ilk, SettlementConduit.Path path, uint256 wad, bytes32 ref, uint256 prior) {
     env e;
 
-    mathint approversSender = approvers(e.msg.sender);
+    mathint canSender = can(e.msg.sender);
     mathint stoppedBefore = stopped();
-    address vaultBefore; address bufferBefore; address recipientBefore;
-    vaultBefore, bufferBefore, recipientBefore = routes(ilk);
+    address targetBefore = routes(ilk, path);
     SettlementConduit.Status priorStatus = currentContract.settlements[prior].status;
-    mathint lookupBefore = lookup(lookupKey(ilk, leg, ref));
-    mathint countBefore = count();
+    mathint lookupBefore = lookup(ilk, dirOf(path), ref);
+    mathint idsBefore = ids();
     mathint delayBefore = delay();
 
-    approve@withrevert(e, ilk, leg, wad, ref, prior);
+    plot@withrevert(e, ilk, path, wad, ref, prior);
 
     bool revert1 = e.msg.value > 0;
-    bool revert2 = approversSender != 1;
+    bool revert2 = canSender != 1;
     bool revert3 = stoppedBefore != 0;
     bool revert4 = wad == 0;
-    bool revert5 = leg == SettlementConduit.Leg.PrimeToCore ? bufferBefore == 0 : recipientBefore == 0;
-    bool revert6 = prior != 0 && !isPendingOrDone(priorStatus);
+    bool revert5 = targetBefore == 0;
+    bool revert6 = prior != 0 && !holdsRef(priorStatus);
     bool revert7 = lookupBefore != 0;
-    bool revert8 = countBefore == max_uint256;
+    bool revert8 = idsBefore == max_uint256;
     bool revert9 = e.block.timestamp + delayBefore > max_uint256;
 
     assert lastReverted <=> revert1 || revert2 || revert3 || revert4 || revert5 ||
-                            revert6 || revert7 || revert8 || revert9, "approve revert rules failed";
+                            revert6 || revert7 || revert8 || revert9, "plot revert rules failed";
 }
 
-// --- Cancellation ---
+// --- Dropping ---
 
-rule cancel(uint256 id) {
+rule drop(uint256 id) {
     env e;
 
-    bytes32 ilkBefore; SettlementConduit.Leg legBefore; SettlementConduit.Status statusBefore;
-    uint256 wadBefore; uint256 etaBefore; uint256 priorBefore; bytes32 refBefore; bytes32 routeBefore;
-    ilkBefore, legBefore, statusBefore, wadBefore, etaBefore, priorBefore, refBefore, routeBefore = settlements(id);
-    bytes32 key = lookupKey(ilkBefore, legBefore, refBefore);
+    bytes32 ilkBefore; SettlementConduit.Path pathBefore; SettlementConduit.Status statusBefore;
+    uint256 wadBefore; uint256 etaBefore; uint256 priorBefore; bytes32 refBefore; address targetBefore;
+    ilkBefore, pathBefore, statusBefore, wadBefore, etaBefore, priorBefore, refBefore, targetBefore = settlements(id);
+    SettlementConduit.Dir dir = dirOf(pathBefore);
 
     uint256 otherId;
     require otherId != id;
-    bytes32 otherKey;
-    require otherKey != key;
+    bytes32 otherIlk; SettlementConduit.Dir otherDir; bytes32 otherRef;
+    require otherIlk != ilkBefore || otherDir != dir || otherRef != refBefore;
     SettlementConduit.Status otherStatusBefore = currentContract.settlements[otherId].status;
-    mathint lookupOtherBefore = lookup(otherKey);
-    mathint countBefore = count();
+    mathint lookupOtherBefore = lookup(otherIlk, otherDir, otherRef);
+    mathint idsBefore = ids();
 
-    cancel(e, id);
+    drop(e, id);
 
-    bytes32 ilkAfter; SettlementConduit.Leg legAfter; SettlementConduit.Status statusAfter;
-    uint256 wadAfter; uint256 etaAfter; uint256 priorAfter; bytes32 refAfter; bytes32 routeAfter;
-    ilkAfter, legAfter, statusAfter, wadAfter, etaAfter, priorAfter, refAfter, routeAfter = settlements(id);
+    bytes32 ilkAfter; SettlementConduit.Path pathAfter; SettlementConduit.Status statusAfter;
+    uint256 wadAfter; uint256 etaAfter; uint256 priorAfter; bytes32 refAfter; address targetAfter;
+    ilkAfter, pathAfter, statusAfter, wadAfter, etaAfter, priorAfter, refAfter, targetAfter = settlements(id);
 
-    assert statusAfter == SettlementConduit.Status.Cancelled, "cancel did not set the leg cancelled";
-    assert ilkAfter == ilkBefore && legAfter == legBefore && wadAfter == wadBefore && etaAfter == etaBefore &&
-        priorAfter == priorBefore && refAfter == refBefore && routeAfter == routeBefore,
-        "cancel unexpectedly changed the rest of the leg";
-    assert lookup(key) == 0, "cancel did not free the lookup key";
-    assert lookup(otherKey) == lookupOtherBefore, "cancel unexpectedly changed another lookup key";
-    assert currentContract.settlements[otherId].status == otherStatusBefore, "cancel unexpectedly changed another leg";
-    assert count() == countBefore, "cancel unexpectedly changed count";
+    assert statusAfter == SettlementConduit.Status.Dropped, "drop did not set the leg dropped";
+    assert ilkAfter == ilkBefore && pathAfter == pathBefore && wadAfter == wadBefore && etaAfter == etaBefore &&
+        priorAfter == priorBefore && refAfter == refBefore && targetAfter == targetBefore,
+        "drop unexpectedly changed the rest of the leg";
+    assert lookup(ilkBefore, dir, refBefore) == 0, "drop did not free the reference";
+    assert lookup(otherIlk, otherDir, otherRef) == lookupOtherBefore, "drop unexpectedly changed another reference";
+    assert currentContract.settlements[otherId].status == otherStatusBefore, "drop unexpectedly changed another leg";
+    assert ids() == idsBefore, "drop unexpectedly changed ids";
 }
 
-rule cancel_revert(uint256 id) {
+rule drop_revert(uint256 id) {
     env e;
 
-    mathint approversSender = approvers(e.msg.sender);
+    mathint canSender = can(e.msg.sender);
     mathint wardsSender = wards(e.msg.sender);
     // Read through the getter, which rules out storage holding an out-of-range enum that the contract's own read
     // would panic on
-    bytes32 ilk; SettlementConduit.Leg leg; SettlementConduit.Status statusBefore;
-    uint256 wad; uint256 eta; uint256 prior; bytes32 ref; bytes32 route;
-    ilk, leg, statusBefore, wad, eta, prior, ref, route = settlements(id);
+    bytes32 ilk; SettlementConduit.Path path; SettlementConduit.Status statusBefore;
+    uint256 wad; uint256 eta; uint256 prior; bytes32 ref; address target;
+    ilk, path, statusBefore, wad, eta, prior, ref, target = settlements(id);
 
-    cancel@withrevert(e, id);
+    drop@withrevert(e, id);
 
     bool revert1 = e.msg.value > 0;
-    bool revert2 = approversSender != 1 && wardsSender != 1;
-    bool revert3 = statusBefore != SettlementConduit.Status.Pending;
+    bool revert2 = canSender != 1 && wardsSender != 1;
+    bool revert3 = statusBefore != SettlementConduit.Status.Plotted;
 
-    assert lastReverted <=> revert1 || revert2 || revert3, "cancel revert rules failed";
+    assert lastReverted <=> revert1 || revert2 || revert3, "drop revert rules failed";
+}
+
+// --- Closure ---
+
+rule close(bytes32 ilk, SettlementConduit.Path path, uint256 wad, bytes32 ref) {
+    env e;
+
+    SettlementConduit.Dir dir = dirOf(path);
+    mathint idsBefore = ids();
+    uint256 holderBefore = lookup(ilk, dir, ref);
+    address targetNow = routes(ilk, path);
+
+    uint256 otherId;
+    require otherId != holderBefore && otherId != idsBefore + 1;
+    bytes32 otherIlk; SettlementConduit.Dir otherDir; bytes32 otherRef;
+    require otherIlk != ilk || otherDir != dir || otherRef != ref;
+    SettlementConduit.Status otherStatusBefore = currentContract.settlements[otherId].status;
+    mathint lookupOtherBefore = lookup(otherIlk, otherDir, otherRef);
+    bytes32 anyIlk; SettlementConduit.Dir anyDir;
+    uint256 spentWadBefore; uint256 spentLastBefore;
+    spentWadBefore, spentLastBefore = spent(anyIlk, anyDir);
+    bytes32 hIlkBefore; SettlementConduit.Path hPathBefore; SettlementConduit.Status hStatusBefore;
+    uint256 hWadBefore; uint256 hEtaBefore; uint256 hPriorBefore; bytes32 hRefBefore; address hTargetBefore;
+    hIlkBefore, hPathBefore, hStatusBefore, hWadBefore, hEtaBefore, hPriorBefore, hRefBefore, hTargetBefore = settlements(holderBefore);
+    mathint daiVowBefore = vat.dai(vow());
+    mathint sinVowBefore = vat.sin(vow());
+    mathint supplyBefore = usds.totalSupply();
+    mathint drawnBefore = vault.drawn();
+
+    uint256 id = close(e, ilk, path, wad, ref);
+
+    bytes32 ilkAfter; SettlementConduit.Path pathAfter; SettlementConduit.Status statusAfter;
+    uint256 wadAfter; uint256 etaAfter; uint256 priorAfter; bytes32 refAfter; address targetAfter;
+    ilkAfter, pathAfter, statusAfter, wadAfter, etaAfter, priorAfter, refAfter, targetAfter = settlements(id);
+    uint256 spentWadAfter; uint256 spentLastAfter;
+    spentWadAfter, spentLastAfter = spent(anyIlk, anyDir);
+
+    assert statusAfter == SettlementConduit.Status.Closed, "close did not set the leg closed";
+    assert lookup(ilk, dir, ref) == id, "close left the reference free";
+    assert holderBefore != 0 => id == holderBefore && ids() == idsBefore &&
+        ilkAfter == hIlkBefore && pathAfter == hPathBefore && wadAfter == hWadBefore && etaAfter == hEtaBefore &&
+        priorAfter == hPriorBefore && refAfter == hRefBefore && targetAfter == hTargetBefore,
+        "close changed more than the status of the leg that held the reference";
+    assert holderBefore == 0 => id == idsBefore + 1 && ids() == idsBefore + 1 &&
+        ilkAfter == ilk && pathAfter == path && wadAfter == wad && etaAfter == e.block.timestamp &&
+        priorAfter == 0 && refAfter == ref && targetAfter == targetNow,
+        "close did not record the obligation as a new closed leg";
+    assert lookup(otherIlk, otherDir, otherRef) == lookupOtherBefore, "close changed another reference";
+    assert currentContract.settlements[otherId].status == otherStatusBefore, "close unexpectedly changed another leg";
+    assert spentWadAfter == spentWadBefore && spentLastAfter == spentLastBefore, "close unexpectedly changed spent";
+    assert vat.dai(vow()) == daiVowBefore && vat.sin(vow()) == sinVowBefore && usds.totalSupply() == supplyBefore &&
+        vault.drawn() == drawnBefore, "close moved funds";
+}
+
+rule close_revert(bytes32 ilk, SettlementConduit.Path path, uint256 wad, bytes32 ref) {
+    env e;
+
+    mathint wardsSender = wards(e.msg.sender);
+    uint256 holder = lookup(ilk, dirOf(path), ref);
+    // Read through the getter, which rules out storage holding an out-of-range enum that the contract's own read
+    // would panic on
+    bytes32 hIlk; SettlementConduit.Path hPath; SettlementConduit.Status holderStatus;
+    uint256 hWad; uint256 hEta; uint256 hPrior; bytes32 hRef; address hTarget;
+    hIlk, hPath, holderStatus, hWad, hEta, hPrior, hRef, hTarget = settlements(holder);
+    mathint idsBefore = ids();
+
+    close@withrevert(e, ilk, path, wad, ref);
+
+    bool revert1 = e.msg.value > 0;
+    bool revert2 = wardsSender != 1;
+    bool revert3 = wad == 0;
+    bool revert4 = holder != 0 && holderStatus != SettlementConduit.Status.Plotted;
+    bool revert5 = holder == 0 && idsBefore == max_uint256;
+
+    assert lastReverted <=> revert1 || revert2 || revert3 || revert4 || revert5, "close revert rules failed";
 }
 
 // --- Execution ---
 
-// Bookkeeping common to both legs
+// Bookkeeping common to every path
 rule exec(uint256 id) {
     env e;
 
-    bytes32 ilkBefore; SettlementConduit.Leg legBefore; SettlementConduit.Status statusBefore;
-    uint256 wadBefore; uint256 etaBefore; uint256 priorBefore; bytes32 refBefore; bytes32 routeBefore;
-    ilkBefore, legBefore, statusBefore, wadBefore, etaBefore, priorBefore, refBefore, routeBefore = settlements(id);
-    address vaultAddr; address bufferAddr; address recipientAddr;
-    vaultAddr, bufferAddr, recipientAddr = routes(ilkBefore);
-    require vaultAddr == 0 || vaultAddr == vault;
+    bytes32 ilkBefore; SettlementConduit.Path pathBefore; SettlementConduit.Status statusBefore;
+    uint256 wadBefore; uint256 etaBefore; uint256 priorBefore; bytes32 refBefore; address targetBefore;
+    ilkBefore, pathBefore, statusBefore, wadBefore, etaBefore, priorBefore, refBefore, targetBefore = settlements(id);
+    // The vault mock is the only vault in the scene
+    require pathBefore != SettlementConduit.Path.Draw || targetBefore == vault;
+    SettlementConduit.Dir dir = dirOf(pathBefore);
 
-    mathint windowBefore = window();
+    mathint tauBefore = tau();
     uint256 spentWadBefore; uint256 spentLastBefore;
-    spentWadBefore, spentLastBefore = spent(ilkBefore, legBefore);
-    bool newPeriod = windowBefore != 0 && e.block.timestamp / windowBefore != spentLastBefore / windowBefore;
+    spentWadBefore, spentLastBefore = spent(ilkBefore, dir);
+    bool newPeriod = tauBefore != 0 && e.block.timestamp / tauBefore != spentLastBefore / tauBefore;
 
-    bytes32 otherIlk; SettlementConduit.Leg otherLeg;
-    require otherIlk != ilkBefore || otherLeg != legBefore;
+    bytes32 otherIlk; SettlementConduit.Dir otherDir;
+    require otherIlk != ilkBefore || otherDir != dir;
     uint256 spentWadOtherBefore; uint256 spentLastOtherBefore;
-    spentWadOtherBefore, spentLastOtherBefore = spent(otherIlk, otherLeg);
+    spentWadOtherBefore, spentLastOtherBefore = spent(otherIlk, otherDir);
     uint256 otherId;
     require otherId != id;
     SettlementConduit.Status otherStatusBefore = currentContract.settlements[otherId].status;
-    bytes32 key = lookupKey(ilkBefore, legBefore, refBefore);
-    mathint lookupBefore = lookup(key);
-    mathint countBefore = count();
+    mathint lookupBefore = lookup(ilkBefore, dir, refBefore);
+    mathint idsBefore = ids();
 
     exec(e, id);
 
-    bytes32 ilkAfter; SettlementConduit.Leg legAfter; SettlementConduit.Status statusAfter;
-    uint256 wadAfter; uint256 etaAfter; uint256 priorAfter; bytes32 refAfter; bytes32 routeAfter;
-    ilkAfter, legAfter, statusAfter, wadAfter, etaAfter, priorAfter, refAfter, routeAfter = settlements(id);
+    bytes32 ilkAfter; SettlementConduit.Path pathAfter; SettlementConduit.Status statusAfter;
+    uint256 wadAfter; uint256 etaAfter; uint256 priorAfter; bytes32 refAfter; address targetAfter;
+    ilkAfter, pathAfter, statusAfter, wadAfter, etaAfter, priorAfter, refAfter, targetAfter = settlements(id);
 
-    assert statusAfter == SettlementConduit.Status.Done, "exec did not set the leg done";
-    assert ilkAfter == ilkBefore && legAfter == legBefore && wadAfter == wadBefore && etaAfter == etaBefore &&
-        priorAfter == priorBefore && refAfter == refBefore && routeAfter == routeBefore,
+    assert statusAfter == SettlementConduit.Status.Executed, "exec did not set the leg executed";
+    assert ilkAfter == ilkBefore && pathAfter == pathBefore && wadAfter == wadBefore && etaAfter == etaBefore &&
+        priorAfter == priorBefore && refAfter == refBefore && targetAfter == targetBefore,
         "exec unexpectedly changed the rest of the leg";
     uint256 spentWadAfter; uint256 spentLastAfter;
-    spentWadAfter, spentLastAfter = spent(ilkBefore, legBefore);
+    spentWadAfter, spentLastAfter = spent(ilkBefore, dir);
     assert spentWadAfter == (newPeriod ? 0 : spentWadBefore) + wadBefore,
         "exec did not add the amount to the period's spent";
     assert spentLastAfter == e.block.timestamp, "exec did not record its timestamp";
     uint256 spentWadOtherAfter; uint256 spentLastOtherAfter;
-    spentWadOtherAfter, spentLastOtherAfter = spent(otherIlk, otherLeg);
+    spentWadOtherAfter, spentLastOtherAfter = spent(otherIlk, otherDir);
     assert spentWadOtherAfter == spentWadOtherBefore && spentLastOtherAfter == spentLastOtherBefore,
         "exec unexpectedly changed another spent";
     assert currentContract.settlements[otherId].status == otherStatusBefore, "exec unexpectedly changed another leg";
-    assert lookup(key) == lookupBefore, "exec unexpectedly changed the lookup key";
-    assert count() == countBefore, "exec unexpectedly changed count";
+    assert lookup(ilkBefore, dir, refBefore) == lookupBefore, "exec unexpectedly changed the reference";
+    assert ids() == idsBefore, "exec unexpectedly changed ids";
 }
 
-// Prime-to-Core through a vault: the Prime's debt and Core's surplus both rise by the amount, no USDS stays anywhere
-rule exec_primeToCore_vault(uint256 id) {
+// Draw: the amount is drawn from the vault and joined into the Vow; Core's surplus rises, no USDS stays anywhere.
+// The vault's own accounting is the AllocatorVault's and is covered by the fork tests, not by the mock.
+rule exec_draw(uint256 id) {
     env e;
 
-    bytes32 ilk; SettlementConduit.Leg leg; SettlementConduit.Status status;
-    uint256 wad; uint256 eta; uint256 prior; bytes32 ref; bytes32 route;
-    ilk, leg, status, wad, eta, prior, ref, route = settlements(id);
-    require leg == SettlementConduit.Leg.PrimeToCore;
-    address vaultAddr; address bufferAddr; address recipientAddr;
-    vaultAddr, bufferAddr, recipientAddr = routes(ilk);
-    require vaultAddr == vault;
-    requireInvariant bufferFollowsVault(ilk);
+    bytes32 ilk; SettlementConduit.Path path; SettlementConduit.Status status;
+    uint256 wad; uint256 eta; uint256 prior; bytes32 ref; address target;
+    ilk, path, status, wad, eta, prior, ref, target = settlements(id);
+    require path == SettlementConduit.Path.Draw;
+    require target == vault;
+    address bufferAddr = vault.buffer();
     address vowAddr = vow();
     require vowAddr != usdsJoin && vowAddr != currentContract && vowAddr != vault;
     require bufferAddr != currentContract;
@@ -734,12 +810,8 @@ rule exec_primeToCore_vault(uint256 id) {
     mathint rad = wad * RAY();
     mathint daiVowBefore = vat.dai(vowAddr);
     mathint sinVowBefore = vat.sin(vowAddr);
-    mathint sinVaultBefore = vat.sin(vault);
-    mathint daiVaultBefore = vat.dai(vault);
     mathint daiJoinBefore = vat.dai(usdsJoin);
     mathint daiConduitBefore = vat.dai(currentContract);
-    mathint viceBefore = vat.vice();
-    mathint debtBefore = vat.debt();
     mathint drawnBefore = vault.drawn();
     mathint supplyBefore = usds.totalSupply();
     mathint balBufferBefore = usds.balanceOf(bufferAddr);
@@ -749,28 +821,23 @@ rule exec_primeToCore_vault(uint256 id) {
 
     assert vat.dai(vowAddr) == daiVowBefore + rad, "exec did not credit Core's surplus";
     assert vat.sin(vowAddr) == sinVowBefore, "exec unexpectedly changed the Vow's sin";
-    assert vat.sin(vault) == sinVaultBefore + rad, "exec did not increase the Prime's debt";
-    assert vat.dai(vault) == daiVaultBefore, "exec left internal dai at the vault";
     assert vat.dai(usdsJoin) == daiJoinBefore, "exec left internal dai at the join";
     assert vat.dai(currentContract) == daiConduitBefore, "exec left internal dai at the conduit";
-    assert vat.vice() == viceBefore + rad && vat.debt() == debtBefore + rad, "exec did not book the new debt";
     assert vault.drawn() == drawnBefore + wad, "exec did not draw the amount";
     assert usds.totalSupply() == supplyBefore, "exec did not burn what it minted";
     assert usds.balanceOf(bufferAddr) == balBufferBefore, "exec left USDS in the buffer";
     assert usds.balanceOf(currentContract) == balConduitBefore, "exec left USDS in the conduit";
 }
 
-// Prime-to-Core from a Prime-funded buffer: the Prime's own USDS is burned into Core's surplus, no debt changes
-rule exec_primeToCore_buffer(uint256 id) {
+// Pull: the counterparty's own USDS is pulled from the pre-funded buffer and burned into Core's surplus, no debt changes
+rule exec_pull(uint256 id) {
     env e;
 
-    bytes32 ilk; SettlementConduit.Leg leg; SettlementConduit.Status status;
-    uint256 wad; uint256 eta; uint256 prior; bytes32 ref; bytes32 route;
-    ilk, leg, status, wad, eta, prior, ref, route = settlements(id);
-    require leg == SettlementConduit.Leg.PrimeToCore;
-    address vaultAddr; address bufferAddr; address recipientAddr;
-    vaultAddr, bufferAddr, recipientAddr = routes(ilk);
-    require vaultAddr == 0;
+    bytes32 ilk; SettlementConduit.Path path; SettlementConduit.Status status;
+    uint256 wad; uint256 eta; uint256 prior; bytes32 ref; address target;
+    ilk, path, status, wad, eta, prior, ref, target = settlements(id);
+    require path == SettlementConduit.Path.Pull;
+    address bufferAddr = target;
     address vowAddr = vow();
     require vowAddr != usdsJoin && vowAddr != currentContract;
     require bufferAddr != currentContract;
@@ -794,22 +861,21 @@ rule exec_primeToCore_buffer(uint256 id) {
     assert vat.dai(usdsJoin) == daiJoinBefore - rad, "exec did not take the backing dai from the join";
     assert vat.dai(currentContract) == daiConduitBefore, "exec left internal dai at the conduit";
     assert vat.vice() == viceBefore && vat.debt() == debtBefore, "exec unexpectedly changed system debt";
-    assert vault.drawn() == drawnBefore, "exec drew from a vault on a Prime-funded route";
-    assert usds.totalSupply() == supplyBefore - wad, "exec did not burn the Prime's USDS";
+    assert vault.drawn() == drawnBefore, "exec drew from a vault on a pull";
+    assert usds.totalSupply() == supplyBefore - wad, "exec did not burn the counterparty's USDS";
     assert usds.balanceOf(bufferAddr) == balBufferBefore - wad, "exec did not pull the amount from the buffer";
     assert usds.balanceOf(currentContract) == balConduitBefore, "exec left USDS in the conduit";
 }
 
-// Core-to-Prime: the Vow's sin rises by the amount and the recipient receives it as USDS
-rule exec_coreToPrime(uint256 id) {
+// Send: the Vow's sin rises by the amount and the recipient receives it as USDS
+rule exec_send(uint256 id) {
     env e;
 
-    bytes32 ilk; SettlementConduit.Leg leg; SettlementConduit.Status status;
-    uint256 wad; uint256 eta; uint256 prior; bytes32 ref; bytes32 route;
-    ilk, leg, status, wad, eta, prior, ref, route = settlements(id);
-    require leg == SettlementConduit.Leg.CoreToPrime;
-    address vaultAddr; address bufferAddr; address recipientAddr;
-    vaultAddr, bufferAddr, recipientAddr = routes(ilk);
+    bytes32 ilk; SettlementConduit.Path path; SettlementConduit.Status status;
+    uint256 wad; uint256 eta; uint256 prior; bytes32 ref; address target;
+    ilk, path, status, wad, eta, prior, ref, target = settlements(id);
+    require path == SettlementConduit.Path.Send;
+    address recipientAddr = target;
     address vowAddr = vow();
     require vowAddr != usdsJoin;
 
@@ -831,37 +897,67 @@ rule exec_coreToPrime(uint256 id) {
     assert vat.dai(currentContract) == daiConduitBefore, "exec left internal dai at the conduit";
     assert vat.dai(usdsJoin) == daiJoinBefore + rad, "exec did not back the minted USDS at the join";
     assert vat.vice() == viceBefore + rad && vat.debt() == debtBefore + rad, "exec did not book the new debt";
-    assert vault.drawn() == drawnBefore, "exec drew from a vault on a Core-to-Prime leg";
+    assert vault.drawn() == drawnBefore, "exec drew from a vault on a send";
     assert usds.totalSupply() == supplyBefore + wad, "exec did not mint the payment";
     assert usds.balanceOf(recipientAddr) == balRecipientBefore + wad, "exec did not pay the recipient";
 }
 
-rule exec_primeToCore_vault_revert(uint256 id) {
+// Changing the address of a leg's path after plotting makes the leg non-executable, independently of how the
+// contract stores the binding
+rule pathChangeInvalidatesApproval(bytes32 ilk, SettlementConduit.Path path, uint256 wad, bytes32 ref, uint256 prior, bytes32 what, address data) {
+    env eApprover;
+    env eWard;
+    env eOperator;
+
+    uint256 id = plot(eApprover, ilk, path, wad, ref, prior);
+    address targetBefore = routes(ilk, path);
+
+    file(eWard, ilk, what, data);
+    require routes(ilk, path) != targetBefore;
+
+    exec@withrevert(eOperator, id);
+
+    assert lastReverted, "exec succeeded after the leg's path changed";
+}
+
+// Revert conditions shared by every path, read before the call
+function execCommonReverts(env e, uint256 id) returns bool {
+    bytes32 ilk; SettlementConduit.Path path; SettlementConduit.Status status;
+    uint256 wad; uint256 eta; uint256 prior; bytes32 ref; address target;
+    ilk, path, status, wad, eta, prior, ref, target = settlements(id);
+    SettlementConduit.Dir dir = dirOf(path);
+    mathint tauBefore = tau();
+    uint256 spentWadBefore; uint256 spentLastBefore;
+    spentWadBefore, spentLastBefore = spent(ilk, dir);
+    bool newPeriod = tauBefore != 0 && e.block.timestamp / tauBefore != spentLastBefore / tauBefore;
+    mathint spentBefore = newPeriod ? 0 : spentWadBefore;
+    SettlementConduit.Status priorStatus = currentContract.settlements[prior].status;
+
+    return e.msg.value > 0 ||
+        may(e.msg.sender) != 1 ||
+        stopped() != 0 ||
+        vat.live() != 1 ||
+        status != SettlementConduit.Status.Plotted ||
+        e.block.timestamp < eta ||
+        (prior != 0 && !isSettled(priorStatus)) ||
+        routes(ilk, path) != target ||
+        spentBefore + wad > cap(ilk, dir);
+}
+
+rule exec_draw_revert(uint256 id) {
     env e;
 
-    bytes32 ilk; SettlementConduit.Leg leg; SettlementConduit.Status status;
-    uint256 wad; uint256 eta; uint256 prior; bytes32 ref; bytes32 route;
-    ilk, leg, status, wad, eta, prior, ref, route = settlements(id);
-    require leg == SettlementConduit.Leg.PrimeToCore;
-    address vaultAddr; address bufferAddr; address recipientAddr;
-    vaultAddr, bufferAddr, recipientAddr = routes(ilk);
-    require vaultAddr == vault;
-    requireInvariant bufferFollowsVault(ilk);
+    bytes32 ilk; SettlementConduit.Path path; SettlementConduit.Status status;
+    uint256 wad; uint256 eta; uint256 prior; bytes32 ref; address target;
+    ilk, path, status, wad, eta, prior, ref, target = settlements(id);
+    require path == SettlementConduit.Path.Draw;
+    require target == vault;
+    address bufferAddr = vault.buffer();
     address vowAddr = vow();
     require vowAddr != usdsJoin && vowAddr != currentContract && vowAddr != vault;
     require bufferAddr != currentContract;
 
-    mathint operatorsSender = operators(e.msg.sender);
-    mathint stoppedBefore = stopped();
-    mathint liveBefore = vat.live();
-    SettlementConduit.Status priorStatus = currentContract.settlements[prior].status;
-    bytes32 routeNow = routeHash(ilk);
-    mathint windowBefore = window();
-    uint256 spentWadBefore; uint256 spentLastBefore;
-    spentWadBefore, spentLastBefore = spent(ilk, leg);
-    bool newPeriod = windowBefore != 0 && e.block.timestamp / windowBefore != spentLastBefore / windowBefore;
-    mathint spentBefore = newPeriod ? 0 : spentWadBefore;
-    mathint capBefore = cap(ilk, leg);
+    bool common = execCommonReverts(e, id);
     mathint rad = wad * RAY();
     mathint vaultWardsConduit = vault.wards(currentContract);
     mathint vatWardsVault = vat.wards(vault);
@@ -882,66 +978,44 @@ rule exec_primeToCore_vault_revert(uint256 id) {
 
     exec@withrevert(e, id);
 
-    bool revert1 = e.msg.value > 0;
-    bool revert2 = operatorsSender != 1;
-    bool revert3 = stoppedBefore != 0;
-    bool revert4 = liveBefore != 1;
-    bool revert5 = status != SettlementConduit.Status.Pending;
-    bool revert6 = e.block.timestamp < eta;
-    bool revert7 = prior != 0 && priorStatus != SettlementConduit.Status.Done;
-    bool revert8 = route != routeNow;
-    bool revert9 = spentBefore + wad > capBefore;
-    bool revert10 = vaultWardsConduit != 1;
-    bool revert11 = rad > max_uint256;
-    bool revert12 = vatWardsVault != 1;
-    bool revert13 = sinVaultBefore + rad > max_uint256;
-    bool revert14 = daiVaultBefore + rad > max_uint256;
-    bool revert15 = viceBefore + rad > max_uint256;
-    bool revert16 = debtBefore + rad > max_uint256;
-    bool revert17 = drawnBefore + wad > max_uint256;
-    bool revert18 = canVaultJoin != 1;
-    bool revert19 = daiJoinBefore + rad > max_uint256;
-    bool revert20 = usdsWardsJoin != 1;
-    bool revert21 = balBufferBefore + wad > max_uint256;
-    bool revert22 = supplyBefore + wad > max_uint256;
-    bool revert23 = allowanceBufferConduit != max_uint256 && allowanceBufferConduit < wad;
-    bool revert24 = balConduitBefore + wad > max_uint256;
-    bool revert25 = daiVowBefore + rad > max_uint256;
-    bool revert26 = allowanceConduitJoin != max_uint256 && allowanceConduitJoin < wad;
+    bool revert1 = common;
+    bool revert2 = vaultWardsConduit != 1;
+    bool revert3 = rad > max_uint256;
+    bool revert4 = vatWardsVault != 1;
+    bool revert5 = sinVaultBefore + rad > max_uint256;
+    bool revert6 = daiVaultBefore + rad > max_uint256;
+    bool revert7 = viceBefore + rad > max_uint256;
+    bool revert8 = debtBefore + rad > max_uint256;
+    bool revert9 = drawnBefore + wad > max_uint256;
+    bool revert10 = canVaultJoin != 1;
+    bool revert11 = daiJoinBefore + rad > max_uint256;
+    bool revert12 = usdsWardsJoin != 1;
+    bool revert13 = balBufferBefore + wad > max_uint256;
+    bool revert14 = supplyBefore + wad > max_uint256;
+    bool revert15 = allowanceBufferConduit != max_uint256 && allowanceBufferConduit < wad;
+    bool revert16 = balConduitBefore + wad > max_uint256;
+    bool revert17 = daiVowBefore + rad > max_uint256;
+    bool revert18 = allowanceConduitJoin != max_uint256 && allowanceConduitJoin < wad;
 
     assert lastReverted <=> revert1 || revert2 || revert3 || revert4 || revert5 ||
                             revert6 || revert7 || revert8 || revert9 || revert10 ||
                             revert11 || revert12 || revert13 || revert14 || revert15 ||
-                            revert16 || revert17 || revert18 || revert19 || revert20 ||
-                            revert21 || revert22 || revert23 || revert24 || revert25 ||
-                            revert26, "exec revert rules failed";
+                            revert16 || revert17 || revert18, "exec revert rules failed";
 }
 
-rule exec_primeToCore_buffer_revert(uint256 id) {
+rule exec_pull_revert(uint256 id) {
     env e;
 
-    bytes32 ilk; SettlementConduit.Leg leg; SettlementConduit.Status status;
-    uint256 wad; uint256 eta; uint256 prior; bytes32 ref; bytes32 route;
-    ilk, leg, status, wad, eta, prior, ref, route = settlements(id);
-    require leg == SettlementConduit.Leg.PrimeToCore;
-    address vaultAddr; address bufferAddr; address recipientAddr;
-    vaultAddr, bufferAddr, recipientAddr = routes(ilk);
-    require vaultAddr == 0;
+    bytes32 ilk; SettlementConduit.Path path; SettlementConduit.Status status;
+    uint256 wad; uint256 eta; uint256 prior; bytes32 ref; address target;
+    ilk, path, status, wad, eta, prior, ref, target = settlements(id);
+    require path == SettlementConduit.Path.Pull;
+    address bufferAddr = target;
     address vowAddr = vow();
     require vowAddr != usdsJoin && vowAddr != currentContract;
     require bufferAddr != currentContract;
 
-    mathint operatorsSender = operators(e.msg.sender);
-    mathint stoppedBefore = stopped();
-    mathint liveBefore = vat.live();
-    SettlementConduit.Status priorStatus = currentContract.settlements[prior].status;
-    bytes32 routeNow = routeHash(ilk);
-    mathint windowBefore = window();
-    uint256 spentWadBefore; uint256 spentLastBefore;
-    spentWadBefore, spentLastBefore = spent(ilk, leg);
-    bool newPeriod = windowBefore != 0 && e.block.timestamp / windowBefore != spentLastBefore / windowBefore;
-    mathint spentBefore = newPeriod ? 0 : spentWadBefore;
-    mathint capBefore = cap(ilk, leg);
+    bool common = execCommonReverts(e, id);
     mathint rad = wad * RAY();
     mathint allowanceBufferConduit = usds.allowance(bufferAddr, currentContract);
     mathint balBufferBefore = usds.balanceOf(bufferAddr);
@@ -953,53 +1027,32 @@ rule exec_primeToCore_buffer_revert(uint256 id) {
 
     exec@withrevert(e, id);
 
-    bool revert1 = e.msg.value > 0;
-    bool revert2 = operatorsSender != 1;
-    bool revert3 = stoppedBefore != 0;
-    bool revert4 = liveBefore != 1;
-    bool revert5 = status != SettlementConduit.Status.Pending;
-    bool revert6 = e.block.timestamp < eta;
-    bool revert7 = prior != 0 && priorStatus != SettlementConduit.Status.Done;
-    bool revert8 = route != routeNow;
-    bool revert9 = spentBefore + wad > capBefore;
-    bool revert10 = allowanceBufferConduit != max_uint256 && allowanceBufferConduit < wad;
-    bool revert11 = balBufferBefore < wad;
-    bool revert12 = balConduitBefore + wad > max_uint256;
-    bool revert13 = rad > max_uint256;
-    bool revert14 = daiJoinBefore < rad;
-    bool revert15 = daiVowBefore + rad > max_uint256;
-    bool revert16 = allowanceConduitJoin != max_uint256 && allowanceConduitJoin < wad;
-    bool revert17 = supplyBefore < wad;
+    bool revert1 = common;
+    bool revert2 = allowanceBufferConduit != max_uint256 && allowanceBufferConduit < wad;
+    bool revert3 = balBufferBefore < wad;
+    bool revert4 = balConduitBefore + wad > max_uint256;
+    bool revert5 = rad > max_uint256;
+    bool revert6 = daiJoinBefore < rad;
+    bool revert7 = daiVowBefore + rad > max_uint256;
+    bool revert8 = allowanceConduitJoin != max_uint256 && allowanceConduitJoin < wad;
+    bool revert9 = supplyBefore < wad;
 
     assert lastReverted <=> revert1 || revert2 || revert3 || revert4 || revert5 ||
-                            revert6 || revert7 || revert8 || revert9 || revert10 ||
-                            revert11 || revert12 || revert13 || revert14 || revert15 ||
-                            revert16 || revert17, "exec revert rules failed";
+                            revert6 || revert7 || revert8 || revert9, "exec revert rules failed";
 }
 
-rule exec_coreToPrime_revert(uint256 id) {
+rule exec_send_revert(uint256 id) {
     env e;
 
-    bytes32 ilk; SettlementConduit.Leg leg; SettlementConduit.Status status;
-    uint256 wad; uint256 eta; uint256 prior; bytes32 ref; bytes32 route;
-    ilk, leg, status, wad, eta, prior, ref, route = settlements(id);
-    require leg == SettlementConduit.Leg.CoreToPrime;
-    address vaultAddr; address bufferAddr; address recipientAddr;
-    vaultAddr, bufferAddr, recipientAddr = routes(ilk);
+    bytes32 ilk; SettlementConduit.Path path; SettlementConduit.Status status;
+    uint256 wad; uint256 eta; uint256 prior; bytes32 ref; address target;
+    ilk, path, status, wad, eta, prior, ref, target = settlements(id);
+    require path == SettlementConduit.Path.Send;
+    address recipientAddr = target;
     address vowAddr = vow();
     require vowAddr != usdsJoin;
 
-    mathint operatorsSender = operators(e.msg.sender);
-    mathint stoppedBefore = stopped();
-    mathint liveBefore = vat.live();
-    SettlementConduit.Status priorStatus = currentContract.settlements[prior].status;
-    bytes32 routeNow = routeHash(ilk);
-    mathint windowBefore = window();
-    uint256 spentWadBefore; uint256 spentLastBefore;
-    spentWadBefore, spentLastBefore = spent(ilk, leg);
-    bool newPeriod = windowBefore != 0 && e.block.timestamp / windowBefore != spentLastBefore / windowBefore;
-    mathint spentBefore = newPeriod ? 0 : spentWadBefore;
-    mathint capBefore = cap(ilk, leg);
+    bool common = execCommonReverts(e, id);
     mathint rad = wad * RAY();
     mathint vatWardsConduit = vat.wards(currentContract);
     mathint sinVowBefore = vat.sin(vowAddr);
@@ -1014,30 +1067,20 @@ rule exec_coreToPrime_revert(uint256 id) {
 
     exec@withrevert(e, id);
 
-    bool revert1 = e.msg.value > 0;
-    bool revert2 = operatorsSender != 1;
-    bool revert3 = stoppedBefore != 0;
-    bool revert4 = liveBefore != 1;
-    bool revert5 = status != SettlementConduit.Status.Pending;
-    bool revert6 = e.block.timestamp < eta;
-    bool revert7 = prior != 0 && priorStatus != SettlementConduit.Status.Done;
-    bool revert8 = route != routeNow;
-    bool revert9 = spentBefore + wad > capBefore;
-    bool revert10 = vatWardsConduit != 1;
-    bool revert11 = rad > max_uint256;
-    bool revert12 = sinVowBefore + rad > max_uint256;
-    bool revert13 = daiConduitBefore + rad > max_uint256;
-    bool revert14 = viceBefore + rad > max_uint256;
-    bool revert15 = debtBefore + rad > max_uint256;
-    bool revert16 = canConduitJoin != 1;
-    bool revert17 = daiJoinBefore + rad > max_uint256;
-    bool revert18 = usdsWardsJoin != 1;
-    bool revert19 = balRecipientBefore + wad > max_uint256;
-    bool revert20 = supplyBefore + wad > max_uint256;
+    bool revert1 = common;
+    bool revert2 = vatWardsConduit != 1;
+    bool revert3 = rad > max_uint256;
+    bool revert4 = sinVowBefore + rad > max_uint256;
+    bool revert5 = daiConduitBefore + rad > max_uint256;
+    bool revert6 = viceBefore + rad > max_uint256;
+    bool revert7 = debtBefore + rad > max_uint256;
+    bool revert8 = canConduitJoin != 1;
+    bool revert9 = daiJoinBefore + rad > max_uint256;
+    bool revert10 = usdsWardsJoin != 1;
+    bool revert11 = balRecipientBefore + wad > max_uint256;
+    bool revert12 = supplyBefore + wad > max_uint256;
 
     assert lastReverted <=> revert1 || revert2 || revert3 || revert4 || revert5 ||
                             revert6 || revert7 || revert8 || revert9 || revert10 ||
-                            revert11 || revert12 || revert13 || revert14 || revert15 ||
-                            revert16 || revert17 || revert18 || revert19 || revert20,
-                            "exec revert rules failed";
+                            revert11 || revert12, "exec revert rules failed";
 }

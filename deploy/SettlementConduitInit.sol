@@ -27,8 +27,8 @@ interface SettlementConduitLike {
     function vow() external view returns (address);
     function wards(address usr) external view returns (uint256);
     function rely(address usr) external;
-    function addApprover(address usr) external;
-    function addOperator(address usr) external;
+    function hope(address usr) external;
+    function mate(address usr) external;
     function file(bytes32 what, uint256 data) external;
     function file(bytes32 ilk, bytes32 what, address data) external;
     function file(bytes32 ilk, bytes32 what, uint256 data) external;
@@ -53,22 +53,24 @@ interface AllocatorRegistryLike {
 struct SettlementConduitConfig {
     bytes32 conduitKey; // Chainlog key of the conduit, for example "SETTLEMENT_CONDUIT"
     bytes32 momKey; // Chainlog key of the Mom, for example "SETTLEMENT_CONDUIT_MOM"
-    uint256 delay; // Seconds between the approval and the earliest execution of a leg
-    uint256 window; // Cap window in seconds, 0 for lifetime caps
-    address[] approvers; // Addresses allowed to approve and cancel legs
-    address[] operators; // Addresses allowed to execute legs
+    uint256 delay; // Seconds between the plotting and the earliest execution of a leg
+    uint256 tau; // Cap period in seconds, 0 for lifetime caps
+    address[] approvers; // Addresses allowed to plot and drop legs
+    address[] executors; // Addresses allowed to execute legs
 }
 
-/// @notice One settlement route and its caps, set by an executive per counterparty.
-/// @dev Exactly one shape applies: a vault (buffer read from it), a Prime-funded buffer without a vault, or neither
-///      for a recipient that is only ever paid. `recipient` can be combined with any of them.
+/// @notice The execution paths of one counterparty and its caps, set by an executive.
+/// @dev Any combination with at least one address. `vault` enables the `Draw` path, `buffer` the `Pull` path and
+///      `recipient` the `Send` path; a zero address disables the path. `vault` and `buffer` can both be set so that
+///      the approver chooses between a draw and a pre-funded collection; both share the inflow cap and reference
+///      namespace. For a vault, `buffer` is normally the vault's own buffer, which `Draw` uses regardless.
 struct SettlementConduitRouteConfig {
-    bytes32 ilk; // Route key: the allocator ilk, or a label for a counterparty without a vault
+    bytes32 ilk; // Route key: the allocator ilk, or a label for a counterparty without one
     address vault; // AllocatorVault the conduit draws from, or zero
-    address buffer; // Prime-funded buffer the conduit pulls from when there is no vault, or zero
-    address recipient; // Destination of Core-to-Prime legs, or zero
-    uint256 capPrimeToCore; // Max Prime-to-Core amount per window, 18 decimals
-    uint256 capCoreToPrime; // Max Core-to-Prime amount per window, 18 decimals
+    address buffer; // Pre-funded AllocatorBuffer the conduit pulls from, or zero
+    address recipient; // Destination of outflows, or zero
+    uint256 capIn; // Max inflow per cap period across `Draw` and `Pull`, 18 decimals
+    uint256 capOut; // Max outflow per cap period, 18 decimals
 }
 
 /// @notice Core-side initialization, executed by the PauseProxy through an executive.
@@ -89,28 +91,30 @@ library SettlementConduitInit {
         require(mom.conduit() == inst.conduit, "SettlementConduitInit/mom-conduit-mismatch");
         require(mom.owner() == pauseProxy, "SettlementConduitInit/mom-owner-mismatch");
 
-        // Core-to-Prime legs need `Vat.suck`
+        // Outflows need `Vat.suck`
         dss.vat.rely(inst.conduit);
         // The Mom stops the conduit on behalf of the Chief hat
         conduit.rely(inst.mom);
         mom.setAuthority(dss.chainlog.getAddress("MCD_ADM"));
 
         conduit.file("delay", cfg.delay);
-        conduit.file("window", cfg.window);
+        conduit.file("tau", cfg.tau);
         for (uint256 i = 0; i < cfg.approvers.length; i++) {
-            conduit.addApprover(cfg.approvers[i]);
+            conduit.hope(cfg.approvers[i]);
         }
-        for (uint256 i = 0; i < cfg.operators.length; i++) {
-            conduit.addOperator(cfg.operators[i]);
+        for (uint256 i = 0; i < cfg.executors.length; i++) {
+            conduit.mate(cfg.executors[i]);
         }
 
         dss.chainlog.setAddress(cfg.conduitKey, inst.conduit);
         dss.chainlog.setAddress(cfg.momKey, inst.mom);
     }
 
-    /// @notice Sets or replaces the route of one counterparty together with its caps.
-    /// @dev A vault route is checked against the Vat and the AllocatorRegistry so that a typo in `ilk` or a stale
-    ///      vault address fails the executive instead of silently filing an unusable route.
+    /// @notice Sets or replaces the execution paths of one counterparty together with its caps.
+    /// @dev A vault is checked against the Vat and the AllocatorRegistry so that a typo in `ilk` or a stale vault
+    ///      address fails the executive instead of silently filing an unusable path. A pre-funded buffer must be the
+    ///      one the AllocatorRegistry holds for `ilk`: collecting from any other address is not supported here.
+    ///      Paths left at zero are cleared, so this call fully describes the counterparty's configuration.
     function initRoute(
         DssInstance memory dss,
         SettlementConduitInstance memory inst,
@@ -122,24 +126,25 @@ library SettlementConduitInit {
             "SettlementConduitInit/empty-route"
         );
 
-        if (cfg.vault != address(0)) {
-            require(cfg.buffer == address(0), "SettlementConduitInit/buffer-with-vault");
-            require(AllocatorVaultLike(cfg.vault).ilk() == cfg.ilk, "SettlementConduitInit/ilk-mismatch");
-            (, uint256 rate,,,) = dss.vat.ilks(cfg.ilk);
-            require(rate > 0, "SettlementConduitInit/ilk-not-init");
-            address registry = dss.chainlog.getAddress("ALLOCATOR_REGISTRY");
-            require(
-                AllocatorRegistryLike(registry).buffers(cfg.ilk) == AllocatorVaultLike(cfg.vault).buffer(),
-                "SettlementConduitInit/buffer-not-registered"
-            );
-            conduit.file(cfg.ilk, "vault", cfg.vault);
-        } else {
-            // Clearing the vault also clears the buffer it had set, so a Prime-funded buffer can be filed next
-            conduit.file(cfg.ilk, "vault", address(0));
-            conduit.file(cfg.ilk, "buffer", cfg.buffer);
+        if (cfg.vault != address(0) || cfg.buffer != address(0)) {
+            address registered = AllocatorRegistryLike(dss.chainlog.getAddress("ALLOCATOR_REGISTRY")).buffers(cfg.ilk);
+            if (cfg.vault != address(0)) {
+                require(AllocatorVaultLike(cfg.vault).ilk() == cfg.ilk, "SettlementConduitInit/ilk-mismatch");
+                (, uint256 rate,,,) = dss.vat.ilks(cfg.ilk);
+                require(rate > 0, "SettlementConduitInit/ilk-not-init");
+                require(
+                    AllocatorVaultLike(cfg.vault).buffer() == registered, "SettlementConduitInit/buffer-not-registered"
+                );
+            }
+            if (cfg.buffer != address(0)) {
+                require(cfg.buffer == registered, "SettlementConduitInit/buffer-not-registered");
+            }
         }
-        conduit.file(cfg.ilk, "recipient", cfg.recipient);
-        conduit.file(cfg.ilk, "capPrimeToCore", cfg.capPrimeToCore);
-        conduit.file(cfg.ilk, "capCoreToPrime", cfg.capCoreToPrime);
+
+        conduit.file(cfg.ilk, "draw", cfg.vault);
+        conduit.file(cfg.ilk, "pull", cfg.buffer);
+        conduit.file(cfg.ilk, "send", cfg.recipient);
+        conduit.file(cfg.ilk, "capIn", cfg.capIn);
+        conduit.file(cfg.ilk, "capOut", cfg.capOut);
     }
 }
