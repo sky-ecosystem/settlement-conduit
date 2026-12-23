@@ -143,7 +143,7 @@ contract SettlementConduitTest is Test {
         vm.expectRevert("SettlementConduit/not-authorized");
         conduit.file(ILK, "capIn", 1);
         vm.expectRevert("SettlementConduit/not-authorized");
-        conduit.close(1);
+        conduit.close(ILK, SettlementConduit.Path.Draw, 1, REF);
         vm.stopPrank();
     }
 
@@ -306,15 +306,19 @@ contract SettlementConduitTest is Test {
         // Wards only: approvers drop, they do not record external settlements
         vm.prank(approver);
         vm.expectRevert("SettlementConduit/not-authorized");
-        conduit.close(inflow);
+        conduit.close(ILK, SettlementConduit.Path.Draw, 1, REF);
+        vm.expectRevert("SettlementConduit/zero-wad");
+        conduit.close(ILK, SettlementConduit.Path.Draw, 0, REF);
         vm.prank(executor);
         vm.expectRevert("SettlementConduit/prior-not-settled");
         conduit.exec(payout);
 
-        // An executive settled the inflow directly, so governance closes the conduit's record of it
+        // An executive settled the inflow directly, so governance closes the obligation by its key
         vm.expectEmit(true, true, true, true);
-        emit SettlementConduit.Close(inflow);
-        conduit.close(inflow);
+        emit SettlementConduit.Close(inflow, ILK, SettlementConduit.Path.Draw, 1, REF);
+        uint256 closed = conduit.close(ILK, SettlementConduit.Path.Draw, 1, REF);
+        assertEq(closed, inflow);
+        assertEq(conduit.ids(), 2); // the plotted leg held the reference, so no leg is recorded
         assertEq(uint256(_status(inflow)), uint256(SettlementConduit.Status.Closed));
         // The reference stays consumed and the leg is final
         assertEq(conduit.lookup(ILK, SettlementConduit.Dir.In, REF), inflow);
@@ -322,7 +326,7 @@ contract SettlementConduitTest is Test {
         vm.expectRevert("SettlementConduit/ref-already-used");
         conduit.plot(ILK, SettlementConduit.Path.Draw, 1, REF, 0);
         vm.expectRevert("SettlementConduit/not-plotted");
-        conduit.close(inflow);
+        conduit.close(ILK, SettlementConduit.Path.Draw, 1, REF);
         vm.prank(approver);
         vm.expectRevert("SettlementConduit/not-plotted");
         conduit.drop(inflow);
@@ -336,13 +340,97 @@ contract SettlementConduitTest is Test {
         _exec(payout);
         _plot(SettlementConduit.Path.Send, 1, "later", inflow);
 
+        // An executed leg cannot be closed: that obligation settled through the conduit
+        vm.expectRevert("SettlementConduit/not-plotted");
+        conduit.close(ILK, SettlementConduit.Path.Send, 1, REF);
+
         // Closing stays available while stopped, like dropping
         uint256 other = _plot(SettlementConduit.Path.Draw, 1, "other", 0);
         conduit.file("stopped", 1);
-        conduit.close(other);
+        conduit.close(ILK, SettlementConduit.Path.Draw, 1, "other");
         assertEq(uint256(_status(other)), uint256(SettlementConduit.Status.Closed));
+    }
+
+    function testCloseAfterDrop() public {
+        // An approver drops the leg an executive already paid, before the executive's close lands
+        uint256 wad = 400_000 * WAD;
+        uint256 inflow = _plot(SettlementConduit.Path.Draw, wad, REF, 0);
+        uint256 payout = _plot(SettlementConduit.Path.Send, 1, REF, inflow);
+        vm.prank(approver);
+        conduit.drop(inflow);
+        assertEq(conduit.lookup(ILK, SettlementConduit.Dir.In, REF), 0);
+
+        // The close names the obligation, so it records a closed leg and consumes the reference again
+        vm.expectEmit(true, true, true, true);
+        emit SettlementConduit.Close(3, ILK, SettlementConduit.Path.Draw, wad, REF);
+        uint256 closed = conduit.close(ILK, SettlementConduit.Path.Draw, wad, REF);
+        assertEq(closed, 3);
+        assertEq(conduit.ids(), 3);
+        (
+            bytes32 ilk,
+            SettlementConduit.Path path,
+            SettlementConduit.Status status,
+            uint256 wad_,
+            uint256 eta,
+            uint256 prior,
+            bytes32 ref,
+            address target
+        ) = conduit.settlements(closed);
+        assertEq(ilk, ILK);
+        assertEq(uint256(path), uint256(SettlementConduit.Path.Draw));
+        assertEq(uint256(status), uint256(SettlementConduit.Status.Closed));
+        assertEq(wad_, wad);
+        assertEq(eta, block.timestamp);
+        assertEq(prior, 0);
+        assertEq(ref, REF);
+        assertEq(target, address(vault));
+        assertEq(conduit.lookup(ILK, SettlementConduit.Dir.In, REF), closed);
+        // The obligation cannot be plotted a second time, on either inflow path
+        conduit.file(ILK, "pull", buffer);
+        vm.prank(approver);
+        vm.expectRevert("SettlementConduit/ref-already-used");
+        conduit.plot(ILK, SettlementConduit.Path.Pull, wad, REF, 0);
+        // The payout that named the dropped leg stays blocked; one that names the closed leg executes
+        vm.prank(executor);
+        vm.expectRevert("SettlementConduit/prior-not-settled");
+        conduit.exec(payout);
+        _exec(_plot(SettlementConduit.Path.Send, 1, "later", closed));
+    }
+
+    function testCloseReplotted() public {
+        // The approver drops and plots the same reference again before the executive casts
+        uint256 wad = 400_000 * WAD;
+        uint256 first = _plot(SettlementConduit.Path.Send, wad, REF, 0);
+        vm.prank(approver);
+        conduit.drop(first);
+        uint256 second = _plot(SettlementConduit.Path.Send, wad, REF, 0);
+
+        // The close reaches the leg that now holds the reference, so nothing pays a second time
+        uint256 closed = conduit.close(ILK, SettlementConduit.Path.Send, wad, REF);
+        assertEq(closed, second);
+        assertEq(uint256(_status(second)), uint256(SettlementConduit.Status.Closed));
+        vm.prank(executor);
         vm.expectRevert("SettlementConduit/not-plotted");
-        conduit.close(99);
+        conduit.exec(second);
+        assertEq(usds.balanceOf(subProxy), 0);
+    }
+
+    function testCloseUnplotted() public {
+        // An executive paid an obligation that nobody plotted: the record is created at once
+        uint256 closed = conduit.close(ILK, SettlementConduit.Path.Send, 1, REF);
+        assertEq(closed, 1);
+        assertEq(uint256(_status(closed)), uint256(SettlementConduit.Status.Closed));
+        assertEq(conduit.lookup(ILK, SettlementConduit.Dir.Out, REF), closed);
+        // The reference is consumed for its direction only
+        _plot(SettlementConduit.Path.Draw, 1, REF, 0);
+        vm.prank(approver);
+        vm.expectRevert("SettlementConduit/ref-already-used");
+        conduit.plot(ILK, SettlementConduit.Path.Send, 1, REF, 0);
+        // A disabled path can still be closed; the recorded leg then has no target
+        conduit.file(ILK, "send", address(0));
+        uint256 again = conduit.close(ILK, SettlementConduit.Path.Send, 1, "other");
+        (,,,,,,, address target) = conduit.settlements(again);
+        assertEq(target, address(0));
     }
 
     // --- Execution ---

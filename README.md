@@ -44,7 +44,7 @@ for the executors. The settlement lifecycle follows DSPause: `plot`, `drop`, `ex
 
 | Role | Managed with | Can |
 | --- | --- | --- |
-| Wards (PauseProxy, Mom) | `rely` / `deny` | set paths, caps, `delay`, `tau` and `stopped`; manage approvers and executors; drop legs; close legs settled elsewhere |
+| Wards (PauseProxy, Mom) | `rely` / `deny` | set paths, caps, `delay`, `tau` and `stopped`; manage approvers and executors; drop legs; close obligations settled elsewhere |
 | Approvers (`can`, e.g. Core Facilitator) | `hope` / `nope` | `plot` and `drop` settlement legs |
 | Executors (`may`) | `mate` / `hate` | `exec` plotted legs |
 | Chief hat | `SettlementConduitMom.setAuthority` | `stop` |
@@ -66,9 +66,12 @@ Executors cannot pick amounts, recipients or paths. Approvers cannot change path
    leg stays plotted. Core-side failures such as missing debt-ceiling headroom are safe to retry later.
 4. An approver or ward can `drop(id)` a plotted leg at any time, which frees its `ref`. A leg that depends on a
    dropped one stays blocked until it is dropped too and plotted again with the replacement as `prior`.
-5. If an executive settles a plotted leg directly, a ward calls `close(id)`. The leg becomes `Closed`, moves no
-   funds, keeps its `ref` consumed and satisfies the dependency of the legs that wait for it. Dropping instead
-   would free the `ref` for a second payment.
+5. If an executive settles an obligation directly, a ward calls `close(ilk, path, wad, ref)`. The call names the
+   obligation and not a leg id, so a drop or a new plot under the same `ref` while the executive waits for the
+   GSM delay cannot defeat it: the plotted leg that holds the `ref` becomes `Closed`, or a closed leg that records
+   `wad` is created when no leg holds it. Either way no funds move, the `ref` stays consumed and the legs that
+   depend on the closed leg can execute. A `ref` held by an executed or closed leg makes the call revert, because
+   that obligation already settled through the conduit.
 
 ## Controls
 
@@ -77,13 +80,13 @@ Executors cannot pick amounts, recipients or paths. Approvers cannot change path
 | Recipient allowlist and fixed accounting route | Per-ilk paths `routes[ilk][path]` set by wards: the AllocatorVault of `Draw`, whose `ilk()` must match the key, the pre-funded buffer of `Pull` and the recipient of `Send`. Legs reference an ilk and a path, never an address. The Vat, Vow and UsdsJoin are immutable. |
 | Approved amounts | Plotted on-chain by approvers and executed verbatim. |
 | Cumulative caps | `cap[ilk][dir]` bounds the total executed within each `tau`-long period, aligned to multiples of `tau` since the Unix epoch, across both paths of the direction. Splitting a payment cannot bypass it. Periods are fixed, so up to twice the cap can execute across a period boundary; caps are sized with that in mind. `tau = 0` turns it into a lifetime cap. Changing `tau` does not grant a fresh cap: the counter restarts only when an execution falls in a different period than the previous one, under the `tau` in force. A longer `tau` counts only the running period's spend, and a `tau` that is not a multiple of the previous one can move the next restart earlier; both stay within the caps that were in force, and governance files a new `tau` at a boundary of the new length together with its cap. Caps default to 0, so nothing executes until governance sets them. |
-| Duplicate and replay protection | A leg executes once (`Plotted` to `Executed`). `(ilk, dir, ref)` cannot be plotted again while a leg with it is plotted, executed or closed, so a correction needs a new `ref`. |
+| Duplicate and replay protection | A leg executes once (`Plotted` to `Executed`). `(ilk, dir, ref)` cannot be plotted again while a leg with it is plotted, executed or closed, so a correction needs a new `ref`. A ward consumes the `ref` of an obligation settled outside the conduit with `close`, whether or not a leg holds it. |
 | Ordering | `prior` dependency, enforced at execution: inflow before outflow when a settlement has both legs. A standalone outflow has none. |
 | Review window | `delay` between plotting and earliest execution. |
 | Configuration changes | A leg stores the address of its path when plotted. Changing that path makes the leg non-executable until the path is restored or the leg is dropped and plotted again. Changing another path of the same ilk does not affect it. |
 | Freeze and restart | `file("stopped", 1)` halts plotting and execution; dropping and closing stay available. The Mom lets the hat do this without delay. Restarting needs an executive. |
 | Shutdown | Nothing executes while `Vat.live() == 0`. |
-| Public evidence | Match events by settlement `id`. `Plot` carries the ilk, path, amount, `eta`, `prior` and reference; `Exec` carries the ilk, path, amount and destination; `Drop` and `Close` carry only the `id`. |
+| Public evidence | Match events by settlement `id`. `Plot` carries the ilk, path, amount, `eta`, `prior` and reference; `Exec` carries the ilk, path, amount and destination; `Close` carries the ilk, path, the amount settled outside and the reference; `Drop` carries only the `id`. |
 
 ## Permissions to set up
 
@@ -152,8 +155,11 @@ Changing a counterparty's paths does not touch the Allocator side, so obsolete p
 - **Independent execution.** Legs execute one by one, each subject to its own `prior`. There is no atomic
   execution of a pair: `Vat.suck` ignores `Line` while `AllocatorVault.draw` needs headroom, so executors may need
   all collections before any payout. Batched plotting is left to the approvers' tooling for now.
-- **External settlement.** When a fallback executive pays a leg that is plotted here, a ward closes it instead of
-  dropping it, so the `ref` stays consumed and the record says how the obligation was met.
+- **External settlement.** When a fallback executive pays an obligation, a ward closes it by key instead of
+  dropping the leg, so the `ref` stays consumed and the record says how the obligation was met. `close` takes the
+  obligation key rather than a leg id because any approver can drop a leg at once while the ward's call waits for
+  the GSM delay; a drop followed by a new plot under the same `ref` would otherwise free the reference for a
+  second payment. Closing by key also records obligations that were paid before anyone plotted them.
 - **Caps** are per ilk and per direction over fixed periods of `tau` seconds, aligned to the Unix epoch. Two full
   caps can execute back to back across a period boundary, which is accepted: the cap bounds one period and
   governance sizes it accordingly. A rolling limit would instead block two legitimate full settlements less than a

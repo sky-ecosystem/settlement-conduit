@@ -95,9 +95,11 @@ invariant idsBounded(uint256 id)
 invariant legHasAmount(uint256 id)
     currentContract.settlements[id].status != SettlementConduit.Status.None => currentContract.settlements[id].wad > 0;
 
-// Every plotted leg was bound to a configured path
+// Every plotted or executed leg was bound to a configured path; a leg that `close` records may name a disabled one
 invariant legHasTarget(uint256 id)
-    currentContract.settlements[id].status != SettlementConduit.Status.None => currentContract.settlements[id].target != 0;
+    (currentContract.settlements[id].status == SettlementConduit.Status.Plotted ||
+     currentContract.settlements[id].status == SettlementConduit.Status.Executed) =>
+        currentContract.settlements[id].target != 0;
 
 // A plotted, executed or closed leg owns the lookup slot of its `(ilk, dir, ref)`, so the same obligation cannot be
 // plotted twice, whichever path of the direction it took
@@ -129,6 +131,9 @@ invariant lookupIsBacked(bytes32 ilk, SettlementConduit.Dir dir, bytes32 ref)
         preserved plot(bytes32 ilk_, SettlementConduit.Path path_, uint256 wad_, bytes32 ref_, uint256 prior_) with (env e) {
             requireInvariant idsBounded(lookup(ilk, dir, ref));
         }
+        preserved close(bytes32 ilk_, SettlementConduit.Path path_, uint256 wad_, bytes32 ref_) with (env e) {
+            requireInvariant idsBounded(lookup(ilk, dir, ref));
+        }
     }
 
 // --- Entry points and storage ---
@@ -145,7 +150,7 @@ rule entrypoints(method f) {
         f.selector == sig:file(bytes32,bytes32,uint256).selector ||
         f.selector == sig:plot(bytes32,SettlementConduit.Path,uint256,bytes32,uint256).selector ||
         f.selector == sig:drop(uint256).selector ||
-        f.selector == sig:close(uint256).selector ||
+        f.selector == sig:close(bytes32,SettlementConduit.Path,uint256,bytes32).selector ||
         f.selector == sig:exec(uint256).selector ||
         f.selector == sig:wards(address).selector ||
         f.selector == sig:can(address).selector ||
@@ -233,19 +238,22 @@ rule storage_affected(method f) {
     assert statusAfter != statusBefore =>
         f.selector == sig:plot(bytes32,SettlementConduit.Path,uint256,bytes32,uint256).selector ||
         f.selector == sig:drop(uint256).selector ||
-        f.selector == sig:close(uint256).selector ||
+        f.selector == sig:close(bytes32,SettlementConduit.Path,uint256,bytes32).selector ||
         f.selector == sig:exec(uint256).selector,
         "settlements[x].status changed in an unexpected function";
     assert ilkAfter != ilkBefore || pathAfter != pathBefore || wadAfter != wadBefore || etaAfter != etaBefore ||
         priorAfter != priorBefore || refAfter != refBefore || targetAfter != targetBefore =>
-        f.selector == sig:plot(bytes32,SettlementConduit.Path,uint256,bytes32,uint256).selector,
+        f.selector == sig:plot(bytes32,SettlementConduit.Path,uint256,bytes32,uint256).selector ||
+        f.selector == sig:close(bytes32,SettlementConduit.Path,uint256,bytes32).selector,
         "settlements[x] changed in an unexpected function";
     assert lookupAfter != lookupBefore =>
         f.selector == sig:plot(bytes32,SettlementConduit.Path,uint256,bytes32,uint256).selector ||
-        f.selector == sig:drop(uint256).selector,
+        f.selector == sig:drop(uint256).selector ||
+        f.selector == sig:close(bytes32,SettlementConduit.Path,uint256,bytes32).selector,
         "lookup[x][y][z] changed in an unexpected function";
     assert idsAfter != idsBefore =>
-        f.selector == sig:plot(bytes32,SettlementConduit.Path,uint256,bytes32,uint256).selector,
+        f.selector == sig:plot(bytes32,SettlementConduit.Path,uint256,bytes32,uint256).selector ||
+        f.selector == sig:close(bytes32,SettlementConduit.Path,uint256,bytes32).selector,
         "ids changed in an unexpected function";
     assert stoppedAfter != stoppedBefore || delayAfter != delayBefore || tauAfter != tauBefore =>
         f.selector == sig:file(bytes32,uint256).selector,
@@ -659,27 +667,32 @@ rule drop_revert(uint256 id) {
 
 // --- Closure ---
 
-rule close(uint256 id) {
+rule close(bytes32 ilk, SettlementConduit.Path path, uint256 wad, bytes32 ref) {
     env e;
 
-    bytes32 ilkBefore; SettlementConduit.Path pathBefore; SettlementConduit.Status statusBefore;
-    uint256 wadBefore; uint256 etaBefore; uint256 priorBefore; bytes32 refBefore; address targetBefore;
-    ilkBefore, pathBefore, statusBefore, wadBefore, etaBefore, priorBefore, refBefore, targetBefore = settlements(id);
+    SettlementConduit.Dir dir = dirOf(path);
+    mathint idsBefore = ids();
+    uint256 holderBefore = lookup(ilk, dir, ref);
+    address targetNow = routes(ilk, path);
 
     uint256 otherId;
-    require otherId != id;
-    bytes32 anyIlk; SettlementConduit.Dir anyDir; bytes32 anyRef;
+    require otherId != holderBefore && otherId != idsBefore + 1;
+    bytes32 otherIlk; SettlementConduit.Dir otherDir; bytes32 otherRef;
+    require otherIlk != ilk || otherDir != dir || otherRef != ref;
     SettlementConduit.Status otherStatusBefore = currentContract.settlements[otherId].status;
-    mathint lookupBefore = lookup(anyIlk, anyDir, anyRef);
+    mathint lookupOtherBefore = lookup(otherIlk, otherDir, otherRef);
+    bytes32 anyIlk; SettlementConduit.Dir anyDir;
     uint256 spentWadBefore; uint256 spentLastBefore;
     spentWadBefore, spentLastBefore = spent(anyIlk, anyDir);
-    mathint idsBefore = ids();
+    bytes32 hIlkBefore; SettlementConduit.Path hPathBefore; SettlementConduit.Status hStatusBefore;
+    uint256 hWadBefore; uint256 hEtaBefore; uint256 hPriorBefore; bytes32 hRefBefore; address hTargetBefore;
+    hIlkBefore, hPathBefore, hStatusBefore, hWadBefore, hEtaBefore, hPriorBefore, hRefBefore, hTargetBefore = settlements(holderBefore);
     mathint daiVowBefore = vat.dai(vow());
     mathint sinVowBefore = vat.sin(vow());
     mathint supplyBefore = usds.totalSupply();
     mathint drawnBefore = vault.drawn();
 
-    close(e, id);
+    uint256 id = close(e, ilk, path, wad, ref);
 
     bytes32 ilkAfter; SettlementConduit.Path pathAfter; SettlementConduit.Status statusAfter;
     uint256 wadAfter; uint256 etaAfter; uint256 priorAfter; bytes32 refAfter; address targetAfter;
@@ -688,32 +701,43 @@ rule close(uint256 id) {
     spentWadAfter, spentLastAfter = spent(anyIlk, anyDir);
 
     assert statusAfter == SettlementConduit.Status.Closed, "close did not set the leg closed";
-    assert ilkAfter == ilkBefore && pathAfter == pathBefore && wadAfter == wadBefore && etaAfter == etaBefore &&
-        priorAfter == priorBefore && refAfter == refBefore && targetAfter == targetBefore,
-        "close unexpectedly changed the rest of the leg";
-    assert lookup(anyIlk, anyDir, anyRef) == lookupBefore, "close changed a reference; it must stay consumed";
-    assert spentWadAfter == spentWadBefore && spentLastAfter == spentLastBefore, "close unexpectedly changed spent";
+    assert lookup(ilk, dir, ref) == id, "close left the reference free";
+    assert holderBefore != 0 => id == holderBefore && ids() == idsBefore &&
+        ilkAfter == hIlkBefore && pathAfter == hPathBefore && wadAfter == hWadBefore && etaAfter == hEtaBefore &&
+        priorAfter == hPriorBefore && refAfter == hRefBefore && targetAfter == hTargetBefore,
+        "close changed more than the status of the leg that held the reference";
+    assert holderBefore == 0 => id == idsBefore + 1 && ids() == idsBefore + 1 &&
+        ilkAfter == ilk && pathAfter == path && wadAfter == wad && etaAfter == e.block.timestamp &&
+        priorAfter == 0 && refAfter == ref && targetAfter == targetNow,
+        "close did not record the obligation as a new closed leg";
+    assert lookup(otherIlk, otherDir, otherRef) == lookupOtherBefore, "close changed another reference";
     assert currentContract.settlements[otherId].status == otherStatusBefore, "close unexpectedly changed another leg";
-    assert ids() == idsBefore, "close unexpectedly changed ids";
+    assert spentWadAfter == spentWadBefore && spentLastAfter == spentLastBefore, "close unexpectedly changed spent";
     assert vat.dai(vow()) == daiVowBefore && vat.sin(vow()) == sinVowBefore && usds.totalSupply() == supplyBefore &&
         vault.drawn() == drawnBefore, "close moved funds";
 }
 
-rule close_revert(uint256 id) {
+rule close_revert(bytes32 ilk, SettlementConduit.Path path, uint256 wad, bytes32 ref) {
     env e;
 
     mathint wardsSender = wards(e.msg.sender);
-    bytes32 ilk; SettlementConduit.Path path; SettlementConduit.Status statusBefore;
-    uint256 wad; uint256 eta; uint256 prior; bytes32 ref; address target;
-    ilk, path, statusBefore, wad, eta, prior, ref, target = settlements(id);
+    uint256 holder = lookup(ilk, dirOf(path), ref);
+    // Read through the getter, which rules out storage holding an out-of-range enum that the contract's own read
+    // would panic on
+    bytes32 hIlk; SettlementConduit.Path hPath; SettlementConduit.Status holderStatus;
+    uint256 hWad; uint256 hEta; uint256 hPrior; bytes32 hRef; address hTarget;
+    hIlk, hPath, holderStatus, hWad, hEta, hPrior, hRef, hTarget = settlements(holder);
+    mathint idsBefore = ids();
 
-    close@withrevert(e, id);
+    close@withrevert(e, ilk, path, wad, ref);
 
     bool revert1 = e.msg.value > 0;
     bool revert2 = wardsSender != 1;
-    bool revert3 = statusBefore != SettlementConduit.Status.Plotted;
+    bool revert3 = wad == 0;
+    bool revert4 = holder != 0 && holderStatus != SettlementConduit.Status.Plotted;
+    bool revert5 = holder == 0 && idsBefore == max_uint256;
 
-    assert lastReverted <=> revert1 || revert2 || revert3, "close revert rules failed";
+    assert lastReverted <=> revert1 || revert2 || revert3 || revert4 || revert5, "close revert rules failed";
 }
 
 // --- Execution ---
