@@ -1,0 +1,48 @@
+name: Certora
+
+permissions: {}
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  certora:
+    name: Certora ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - conduit
+          - mom
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: zulu
+          java-version: '21'
+          java-package: jre
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Install solc-select and Certora
+        run: pip3 install solc-select certora-cli
+
+      - name: Install solc 0.8.24
+        run: solc-select install 0.8.24
+
+      - name: Certora verify ${{ matrix.target }}
+        run: make certora-${{ matrix.target }}
+        env:
+          CERTORAKEY: ${{ secrets.CERTORAKEY }}
