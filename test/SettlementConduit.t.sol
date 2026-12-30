@@ -87,8 +87,24 @@ contract SettlementConduitTest is Test {
         conduit.exec(id);
     }
 
-    function _status(uint256 id) internal view returns (SettlementConduit.Status status) {
-        (,, status,,,,,) = conduit.settlements(id);
+    /// @dev The instructions of `id` are gone from storage
+    function _assertEmpty(uint256 id) internal view {
+        (
+            bytes32 ilk,
+            SettlementConduit.Path path,
+            address target,
+            uint256 wad,
+            uint256 eta,
+            uint256 prior,
+            bytes32 ref
+        ) = conduit.settlements(id);
+        assertEq(ilk, bytes32(0));
+        assertEq(uint256(path), 0);
+        assertEq(target, address(0));
+        assertEq(wad, 0);
+        assertEq(eta, 0);
+        assertEq(prior, 0);
+        assertEq(ref, bytes32(0));
     }
 
     /// @dev The counterparty funds its buffer through its own controller, under its own rate limits
@@ -212,24 +228,23 @@ contract SettlementConduitTest is Test {
         assertEq(id, 1);
         assertEq(conduit.ids(), 1);
 
+        assertEq(uint256(conduit.status(id)), uint256(SettlementConduit.Status.Plotted));
         (
             bytes32 ilk,
             SettlementConduit.Path path,
-            SettlementConduit.Status status,
+            address target,
             uint256 wad,
             uint256 eta,
             uint256 prior,
-            bytes32 ref,
-            address target
+            bytes32 ref
         ) = conduit.settlements(id);
         assertEq(ilk, ILK);
         assertEq(uint256(path), uint256(SettlementConduit.Path.Draw));
-        assertEq(uint256(status), uint256(SettlementConduit.Status.Plotted));
+        assertEq(target, address(vault));
         assertEq(wad, 100 * WAD);
         assertEq(eta, block.timestamp + 1 days);
         assertEq(prior, 0);
         assertEq(ref, REF);
-        assertEq(target, address(vault));
         assertEq(conduit.lookup(ILK, SettlementConduit.Dir.In, REF), id);
     }
 
@@ -280,7 +295,8 @@ contract SettlementConduitTest is Test {
         emit SettlementConduit.Drop(id);
         vm.prank(approver);
         conduit.drop(id);
-        assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Dropped));
+        assertEq(uint256(conduit.status(id)), uint256(SettlementConduit.Status.Dropped));
+        _assertEmpty(id);
         assertEq(conduit.lookup(ILK, SettlementConduit.Dir.In, REF), 0);
 
         vm.prank(approver);
@@ -294,7 +310,7 @@ contract SettlementConduitTest is Test {
         uint256 id2 = _plot(SettlementConduit.Path.Draw, 1, REF, 0);
         conduit.file("stopped", 1);
         conduit.drop(id2);
-        assertEq(uint256(_status(id2)), uint256(SettlementConduit.Status.Dropped));
+        assertEq(uint256(conduit.status(id2)), uint256(SettlementConduit.Status.Dropped));
     }
 
     // --- Closure ---
@@ -318,8 +334,9 @@ contract SettlementConduitTest is Test {
         emit SettlementConduit.Close(inflow, ILK, SettlementConduit.Path.Draw, 1, REF);
         uint256 closed = conduit.close(ILK, SettlementConduit.Path.Draw, 1, REF);
         assertEq(closed, inflow);
-        assertEq(conduit.ids(), 2); // the plotted leg held the reference, so no leg is recorded
-        assertEq(uint256(_status(inflow)), uint256(SettlementConduit.Status.Closed));
+        assertEq(conduit.ids(), 2); // the plotted leg held the reference, so no new id is used
+        assertEq(uint256(conduit.status(inflow)), uint256(SettlementConduit.Status.Closed));
+        _assertEmpty(inflow);
         // The reference stays consumed and the leg is final
         assertEq(conduit.lookup(ILK, SettlementConduit.Dir.In, REF), inflow);
         vm.prank(approver);
@@ -348,7 +365,7 @@ contract SettlementConduitTest is Test {
         uint256 other = _plot(SettlementConduit.Path.Draw, 1, "other", 0);
         conduit.file("stopped", 1);
         conduit.close(ILK, SettlementConduit.Path.Draw, 1, "other");
-        assertEq(uint256(_status(other)), uint256(SettlementConduit.Status.Closed));
+        assertEq(uint256(conduit.status(other)), uint256(SettlementConduit.Status.Closed));
     }
 
     function testCloseAfterDrop() public {
@@ -360,30 +377,15 @@ contract SettlementConduitTest is Test {
         conduit.drop(inflow);
         assertEq(conduit.lookup(ILK, SettlementConduit.Dir.In, REF), 0);
 
-        // The close names the obligation, so it records a closed leg and consumes the reference again
+        // The close names the obligation, so it consumes the reference again under a new id. Only the status and
+        // the reference are stored; the event is the record of the settlement.
         vm.expectEmit(true, true, true, true);
         emit SettlementConduit.Close(3, ILK, SettlementConduit.Path.Draw, wad, REF);
         uint256 closed = conduit.close(ILK, SettlementConduit.Path.Draw, wad, REF);
         assertEq(closed, 3);
         assertEq(conduit.ids(), 3);
-        (
-            bytes32 ilk,
-            SettlementConduit.Path path,
-            SettlementConduit.Status status,
-            uint256 wad_,
-            uint256 eta,
-            uint256 prior,
-            bytes32 ref,
-            address target
-        ) = conduit.settlements(closed);
-        assertEq(ilk, ILK);
-        assertEq(uint256(path), uint256(SettlementConduit.Path.Draw));
-        assertEq(uint256(status), uint256(SettlementConduit.Status.Closed));
-        assertEq(wad_, wad);
-        assertEq(eta, block.timestamp);
-        assertEq(prior, 0);
-        assertEq(ref, REF);
-        assertEq(target, address(vault));
+        assertEq(uint256(conduit.status(closed)), uint256(SettlementConduit.Status.Closed));
+        _assertEmpty(closed);
         assertEq(conduit.lookup(ILK, SettlementConduit.Dir.In, REF), closed);
         // The obligation cannot be plotted a second time, on either inflow path
         conduit.file(ILK, "pull", buffer);
@@ -398,17 +400,21 @@ contract SettlementConduitTest is Test {
     }
 
     function testCloseReplotted() public {
-        // The approver drops and plots the same reference again before the executive casts
+        // The approver drops and plots the same reference again, with a corrected amount, before the executive casts
         uint256 wad = 400_000 * WAD;
         uint256 first = _plot(SettlementConduit.Path.Send, wad, REF, 0);
         vm.prank(approver);
         conduit.drop(first);
-        uint256 second = _plot(SettlementConduit.Path.Send, wad, REF, 0);
+        uint256 second = _plot(SettlementConduit.Path.Send, wad + 1, REF, 0);
 
-        // The close reaches the leg that now holds the reference, so nothing pays a second time
+        // The close reaches the leg that now holds the reference, so nothing pays a second time. The event describes
+        // the settlement as the executive made it; the leg's own instructions are in its Plot event.
+        vm.expectEmit(true, true, true, true);
+        emit SettlementConduit.Close(second, ILK, SettlementConduit.Path.Send, wad, REF);
         uint256 closed = conduit.close(ILK, SettlementConduit.Path.Send, wad, REF);
         assertEq(closed, second);
-        assertEq(uint256(_status(second)), uint256(SettlementConduit.Status.Closed));
+        assertEq(uint256(conduit.status(second)), uint256(SettlementConduit.Status.Closed));
+        _assertEmpty(second);
         vm.prank(executor);
         vm.expectRevert("SettlementConduit/not-plotted");
         conduit.exec(second);
@@ -416,21 +422,23 @@ contract SettlementConduitTest is Test {
     }
 
     function testCloseUnplotted() public {
-        // An executive paid an obligation that nobody plotted: the record is created at once
+        // An executive paid an obligation that nobody plotted: a new id is closed at once, with no instructions
         uint256 closed = conduit.close(ILK, SettlementConduit.Path.Send, 1, REF);
         assertEq(closed, 1);
-        assertEq(uint256(_status(closed)), uint256(SettlementConduit.Status.Closed));
+        assertEq(conduit.ids(), 1);
+        assertEq(uint256(conduit.status(closed)), uint256(SettlementConduit.Status.Closed));
+        _assertEmpty(closed);
         assertEq(conduit.lookup(ILK, SettlementConduit.Dir.Out, REF), closed);
         // The reference is consumed for its direction only
         _plot(SettlementConduit.Path.Draw, 1, REF, 0);
         vm.prank(approver);
         vm.expectRevert("SettlementConduit/ref-already-used");
         conduit.plot(ILK, SettlementConduit.Path.Send, 1, REF, 0);
-        // A disabled path can still be closed; the recorded leg then has no target
+        // A disabled path can still be closed: nothing about the path is stored
         conduit.file(ILK, "send", address(0));
         uint256 again = conduit.close(ILK, SettlementConduit.Path.Send, 1, "other");
-        (,,,,,,, address target) = conduit.settlements(again);
-        assertEq(target, address(0));
+        assertEq(uint256(conduit.status(again)), uint256(SettlementConduit.Status.Closed));
+        assertEq(conduit.lookup(ILK, SettlementConduit.Dir.Out, "other"), again);
     }
 
     // --- Execution ---
@@ -450,7 +458,8 @@ contract SettlementConduitTest is Test {
         assertEq(usds.balanceOf(address(conduit)), 0); // and through the conduit
         assertEq(vat.dai(address(conduit)), 0);
         assertEq(usds.totalSupply(), supplyBefore); // minted and burned within the leg
-        assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Executed));
+        assertEq(uint256(conduit.status(id)), uint256(SettlementConduit.Status.Executed));
+        _assertEmpty(id); // only the status and the reference remain
         (uint256 spentWad, uint256 spentLast) = conduit.spent(ILK, SettlementConduit.Dir.In);
         assertEq(spentWad, wad);
         assertEq(spentLast, block.timestamp);
@@ -471,7 +480,7 @@ contract SettlementConduitTest is Test {
         vm.prank(executor);
         vm.expectRevert("Usds/insufficient-balance");
         conduit.exec(id);
-        assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Plotted));
+        assertEq(uint256(conduit.status(id)), uint256(SettlementConduit.Status.Plotted));
 
         _fundBuffer(wad);
         uint256 supplyBefore = usds.totalSupply();
@@ -483,7 +492,7 @@ contract SettlementConduitTest is Test {
         assertEq(vat.dai(vow), wad * RAY); // Core surplus credited
         assertEq(usds.totalSupply(), supplyBefore - wad); // burned on join
         assertEq(vault.drawn(), wad); // the counterparty's own funding draw; the conduit drew nothing
-        assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Executed));
+        assertEq(uint256(conduit.status(id)), uint256(SettlementConduit.Status.Executed));
         (uint256 spentWad,) = conduit.spent(ILK, SettlementConduit.Dir.In);
         assertEq(spentWad, wad);
     }
@@ -502,7 +511,7 @@ contract SettlementConduitTest is Test {
         assertEq(vat.dai(address(conduit)), 0); // the conduit keeps nothing
         assertEq(vat.vice(), wad * RAY);
         assertEq(vat.debt(), wad * RAY);
-        assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Executed));
+        assertEq(uint256(conduit.status(id)), uint256(SettlementConduit.Status.Executed));
         (uint256 spentWad, uint256 spentLast) = conduit.spent(ILK, SettlementConduit.Dir.Out);
         assertEq(spentWad, wad);
         assertEq(spentLast, block.timestamp);
@@ -528,7 +537,7 @@ contract SettlementConduitTest is Test {
         _exec(id);
         assertEq(usds.balanceOf(skybase), wad);
         assertEq(vat.sin(vow), wad * RAY);
-        assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Executed));
+        assertEq(uint256(conduit.status(id)), uint256(SettlementConduit.Status.Executed));
     }
 
     function testExecReverts() public {
@@ -569,11 +578,11 @@ contract SettlementConduitTest is Test {
         vm.clearMockedCalls();
         assertEq(vault.drawn(), 0);
         assertEq(usds.balanceOf(buffer), 0);
-        assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Plotted));
+        assertEq(uint256(conduit.status(id)), uint256(SettlementConduit.Status.Plotted));
 
         // Once the token behaves the leg executes
         _exec(id);
-        assertEq(uint256(_status(id)), uint256(SettlementConduit.Status.Executed));
+        assertEq(uint256(conduit.status(id)), uint256(SettlementConduit.Status.Executed));
     }
 
     function testExecDelay() public {

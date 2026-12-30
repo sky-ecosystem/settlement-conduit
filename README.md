@@ -62,16 +62,18 @@ Executors cannot pick amounts, recipients or paths. Approvers cannot change path
    it. Inflows go first, so when a settlement has both legs the `Send` leg names the `Draw` or `Pull` leg as
    `prior`. A `Send` leg without an inflow counterpart, as for recipients without an allocator vault, has
    `prior = 0`.
-3. After `delay` seconds an executor calls `exec(id)`. The leg completes atomically, or the call reverts and the
-   leg stays plotted. Core-side failures such as missing debt-ceiling headroom are safe to retry later.
-4. An approver or ward can `drop(id)` a plotted leg at any time, which frees its `ref`. A leg that depends on a
-   dropped one stays blocked until it is dropped too and plotted again with the replacement as `prior`.
+3. After `delay` seconds an executor calls `exec(id)`. The leg completes atomically and its instructions leave
+   storage, or the call reverts and the leg stays plotted. Core-side failures such as missing debt-ceiling headroom
+   are safe to retry later.
+4. An approver or ward can `drop(id)` a plotted leg at any time, which frees its `ref` and deletes its
+   instructions. A leg that depends on a dropped one stays blocked until it is dropped too and plotted again with
+   the replacement as `prior`.
 5. If an executive settles an obligation directly, a ward calls `close(ilk, path, wad, ref)`. The call names the
    obligation and not a leg id, so a drop or a new plot under the same `ref` while the executive waits for the
-   GSM delay cannot defeat it: the plotted leg that holds the `ref` becomes `Closed`, or a closed leg that records
-   `wad` is created when no leg holds it. Either way no funds move, the `ref` stays consumed and the legs that
-   depend on the closed leg can execute. A `ref` held by an executed or closed leg makes the call revert, because
-   that obligation already settled through the conduit.
+   GSM delay cannot defeat it: the plotted leg that holds the `ref` becomes `Closed` and its instructions are
+   deleted, or a new id is closed under the `ref` when no leg holds it. Either way no funds move, the `ref` stays
+   consumed and the legs that depend on the closed id can execute. A `ref` held by an executed or closed leg makes
+   the call revert, because that obligation already settled through the conduit.
 
 ## Controls
 
@@ -86,7 +88,7 @@ Executors cannot pick amounts, recipients or paths. Approvers cannot change path
 | Configuration changes | A leg stores the address of its path when plotted. Changing that path makes the leg non-executable until the path is restored or the leg is dropped and plotted again. Changing another path of the same ilk does not affect it. |
 | Freeze and restart | `file("stopped", 1)` halts plotting and execution; dropping and closing stay available. The Mom lets the hat do this without delay. Restarting needs an executive. |
 | Shutdown | Nothing executes while `Vat.live() == 0`. |
-| Public evidence | Match events by settlement `id`. `Plot` carries the ilk, path, amount, `eta`, `prior` and reference; `Exec` carries the ilk, path, amount and destination; `Close` carries the ilk, path, the amount settled outside and the reference; `Drop` carries only the `id`. |
+| Public evidence | Storage keeps only the status of every `id`, the `lookup` entry of every consumed `ref` and the instructions of the plotted legs; the history of executed, dropped and closed legs is in the events, matched by `id`. `Plot` carries the ilk, path, amount, `eta`, `prior` and reference; `Exec` carries the ilk, path, amount and destination; `Close` carries the ilk, path, amount and reference of the external settlement as the ward asserted them, which can differ from the closed leg's `Plot`; `Drop` carries only the `id`. |
 
 ## Permissions to set up
 
@@ -160,6 +162,12 @@ Changing a counterparty's paths does not touch the Allocator side, so obsolete p
   obligation key rather than a leg id because any approver can drop a leg at once while the ward's call waits for
   the GSM delay; a drop followed by a new plot under the same `ref` would otherwise free the reference for a
   second payment. Closing by key also records obligations that were paid before anyone plotted them.
+- **Minimal state.** Storage holds what later calls read and nothing else: the status of every id, for `prior`
+  dependencies; the `lookup` entry of every consumed `ref`, for replay protection; and the instructions of the
+  plotted legs, for `exec`. The instructions are deleted when a leg is executed, dropped or closed, and an obligation
+  closed before it was plotted gets a status and a `lookup` entry only, much as DSPause keeps only the hash of a
+  plan. The `settlements` getter is therefore empty for any id that is not plotted; past legs are read from the
+  events, which is where the public evidence lives anyway.
 - **Caps** are per ilk and per direction over fixed periods of `tau` seconds, aligned to the Unix epoch. Two full
   caps can execute back to back across a period boundary, which is accepted: the cap bounds one period and
   governance sizes it accordingly. A rolling limit would instead block two legitimate full settlements less than a

@@ -57,6 +57,9 @@ interface AllocatorVaultLike {
 ///      Amounts are calculated, challenged and approved off-chain. Approvers plot each approved leg on-chain,
 ///      executors execute it once its delay has elapsed, and governance (wards) controls every path, limit and role.
 ///      Nothing executes while `stopped` is set or the Vat is not live.
+///      Storage keeps only what later calls read: the status of every leg, the reference of every obligation that
+///      must not be plotted again and the instructions of the legs that wait for execution. The instructions of a
+///      leg are deleted once it is executed, dropped or closed; the events keep its history.
 contract SettlementConduit {
     // --- Types ---
 
@@ -95,16 +98,15 @@ contract SettlementConduit {
         uint256 last; // Timestamp of the last execution, which fixes the current period
     }
 
-    /// @notice A plotted settlement leg.
+    /// @notice Instructions of a plotted settlement leg. They are deleted once the leg is executed, dropped or closed.
     struct Settlement {
         bytes32 ilk; // Route key
         Path path; // Execution path; it fixes the direction
-        Status status; // Lifecycle state
+        address target; // Address of the path at plotting time; execution requires it to be unchanged
         uint256 wad; // Amount in USDS with 18 decimals
-        uint256 eta; // Earliest timestamp at which the leg can be executed, or the closing time of a recorded leg
+        uint256 eta; // Earliest timestamp at which the leg can be executed
         uint256 prior; // Id of a leg that must be `Executed` or `Closed` before this one executes; 0 for none
         bytes32 ref; // Off-chain reference such as the settlement period; unique per `(ilk, dir)`
-        address target; // Address of the path at plotting time; execution requires it to be unchanged
     }
 
     // --- Storage ---
@@ -124,8 +126,10 @@ contract SettlementConduit {
     /// @notice Amount per ilk and direction already executed in the current cap period, and when it was last
     ///         executed.
     mapping(bytes32 => mapping(Dir => Spent)) public spent;
-    /// @notice Settlement legs keyed by id. Ids start at 1.
+    /// @notice Instructions of the plotted legs, keyed by id. Empty for every other id.
     mapping(uint256 => Settlement) public settlements;
+    /// @notice Lifecycle state of every leg, keyed by id. Ids start at 1.
+    mapping(uint256 => Status) public status;
     /// @notice Id of the plotted, executed or closed leg registered under `(ilk, dir, ref)`, 0 if none.
     mapping(bytes32 => mapping(Dir => mapping(bytes32 => uint256))) public lookup;
     /// @notice Last assigned settlement id.
@@ -187,7 +191,8 @@ contract SettlementConduit {
     /// @param what The limit name.
     /// @param data The new value.
     event File(bytes32 indexed ilk, bytes32 indexed what, uint256 data);
-    /// @notice A settlement leg was plotted.
+    /// @notice A settlement leg was plotted. This event is the lasting record of its instructions, which leave
+    ///         storage once the leg is executed, dropped or closed.
     /// @param id Id of the leg.
     /// @param ilk Route key.
     /// @param path Execution path.
@@ -201,10 +206,12 @@ contract SettlementConduit {
     /// @notice A plotted settlement leg was dropped.
     /// @param id Id of the leg.
     event Drop(uint256 indexed id);
-    /// @notice A settlement obligation was recorded as settled outside this contract.
-    /// @param id Id of the closed leg: the plotted leg that held the reference, or a new leg that records the obligation.
+    /// @notice A settlement obligation was recorded as settled outside this contract. `path` and `wad` describe
+    ///         that settlement as the ward asserted it; the instructions of a plotted leg closed by it are in the
+    ///         `Plot` event with the same `id` and can differ.
+    /// @param id Id of the closed leg: the plotted leg that held the reference, or a new id that records the obligation.
     /// @param ilk Route key.
-    /// @param path Execution path.
+    /// @param path Execution path the obligation would have taken.
     /// @param wad Amount settled outside this contract, in USDS with 18 decimals.
     /// @param ref Off-chain reference.
     event Close(uint256 indexed id, bytes32 indexed ilk, Path indexed path, uint256 wad, bytes32 ref);
@@ -351,30 +358,30 @@ contract SettlementConduit {
 
         address target = routes[ilk][path];
         require(target != address(0), "SettlementConduit/route-not-set");
-        Status priorStatus = settlements[prior].status;
+        Status priorStatus = status[prior];
         require(prior == 0 || priorStatus == Status.Plotted || _settled(priorStatus), "SettlementConduit/invalid-prior");
         Dir dir = _dir(path);
         require(lookup[ilk][dir][ref] == 0, "SettlementConduit/ref-already-used");
 
         id = ++ids;
         lookup[ilk][dir][ref] = id;
+        status[id] = Status.Plotted;
         uint256 eta = block.timestamp + delay;
-        settlements[id] = Settlement({
-            ilk: ilk, path: path, status: Status.Plotted, wad: wad, eta: eta, prior: prior, ref: ref, target: target
-        });
+        settlements[id] = Settlement({ilk: ilk, path: path, target: target, wad: wad, eta: eta, prior: prior, ref: ref});
         emit Plot(id, ilk, path, wad, eta, prior, ref);
     }
 
-    /// @notice Drops a plotted settlement leg and frees its reference.
+    /// @notice Drops a plotted settlement leg, deletes its instructions and frees its reference.
     /// @dev Available to approvers and wards, also while stopped. Legs that depend on `id` can no longer execute
     ///      unless they are dropped and plotted again with a new `prior`.
     /// @param id Id of the leg.
     function drop(uint256 id) external {
         require(can[msg.sender] == 1 || wards[msg.sender] == 1, "SettlementConduit/not-authorized");
+        require(status[id] == Status.Plotted, "SettlementConduit/not-plotted");
         Settlement storage s = settlements[id];
-        require(s.status == Status.Plotted, "SettlementConduit/not-plotted");
-        s.status = Status.Dropped;
+        status[id] = Status.Dropped;
         delete lookup[s.ilk][_dir(s.path)][s.ref];
+        delete settlements[id];
         emit Drop(id);
     }
 
@@ -382,13 +389,14 @@ contract SettlementConduit {
     ///         it directly, so that its reference stays consumed. No funds move.
     /// @dev Available to wards only, also while stopped. The obligation is named by its key and not by a leg id, so
     ///      a drop or a new plot under the same reference between the scheduling and the cast of the executive
-    ///      cannot defeat it: the plotted leg that holds the reference is closed, and when no leg holds it a closed
-    ///      leg is recorded. Legs that depend on the closed leg become executable. A reference held by an executed
-    ///      or closed leg reverts, because that obligation already settled through this contract.
+    ///      cannot defeat it: the plotted leg that holds the reference is closed and its instructions are deleted,
+    ///      and when no leg holds it a new id is closed under the reference. Legs that depend on the closed id
+    ///      become executable. A reference held by an executed or closed leg reverts, because that obligation
+    ///      already settled through this contract. The emitted `path` and `wad` are the caller's description of the
+    ///      external settlement; the instructions of a plotted leg it closes stay in that leg's `Plot` event.
     /// @param ilk Route key of the counterparty.
     /// @param path Execution path the obligation would have taken; it fixes the direction.
-    /// @param wad Amount settled outside this contract, in USDS with 18 decimals. A recorded leg stores it; a
-    ///            plotted leg keeps the amount it was plotted with.
+    /// @param wad Amount settled outside this contract, in USDS with 18 decimals.
     /// @param ref Off-chain reference of the obligation.
     /// @return id Id of the closed leg.
     function close(bytes32 ilk, Path path, uint256 wad, bytes32 ref) external auth returns (uint256 id) {
@@ -396,33 +404,24 @@ contract SettlementConduit {
         Dir dir = _dir(path);
         id = lookup[ilk][dir][ref];
         if (id == 0) {
-            // No leg holds the reference, because none was plotted or the plotted one was dropped: record the
-            // obligation so that it cannot be plotted again.
+            // No leg holds the reference, because none was plotted or the plotted one was dropped: consume it under
+            // a new id so that the obligation cannot be plotted again.
             id = ++ids;
             lookup[ilk][dir][ref] = id;
-            settlements[id] = Settlement({
-                ilk: ilk,
-                path: path,
-                status: Status.Closed,
-                wad: wad,
-                eta: block.timestamp,
-                prior: 0,
-                ref: ref,
-                target: routes[ilk][path]
-            });
         } else {
-            Settlement storage s = settlements[id];
-            require(s.status == Status.Plotted, "SettlementConduit/not-plotted");
-            s.status = Status.Closed;
+            require(status[id] == Status.Plotted, "SettlementConduit/not-plotted");
+            delete settlements[id];
         }
+        status[id] = Status.Closed;
         emit Close(id, ilk, path, wad, ref);
     }
 
     // --- Execution ---
 
     /// @notice Executes a plotted settlement leg.
-    /// @dev The whole leg completes atomically or the call reverts and the leg stays plotted, for example when
-    ///      the counterparty's debt ceiling has no headroom for a `Draw` or a `Pull` buffer is not funded yet.
+    /// @dev The whole leg completes atomically and its instructions are deleted, or the call reverts and the leg
+    ///      stays plotted, for example when the counterparty's debt ceiling has no headroom for a `Draw` or a `Pull`
+    ///      buffer is not funded yet.
     ///      Requirements:
     ///      - The caller is an executor, the contract is not stopped and the Vat is live.
     ///      - The leg is plotted, its `eta` has passed and its `prior` leg, if any, is executed or closed.
@@ -433,11 +432,11 @@ contract SettlementConduit {
         require(may[msg.sender] == 1, "SettlementConduit/not-executor");
         require(stopped == 0, "SettlementConduit/stopped");
         require(vat.live() == 1, "SettlementConduit/vat-not-live");
+        require(status[id] == Status.Plotted, "SettlementConduit/not-plotted");
 
-        Settlement storage s = settlements[id];
-        require(s.status == Status.Plotted, "SettlementConduit/not-plotted");
+        Settlement memory s = settlements[id];
         require(block.timestamp >= s.eta, "SettlementConduit/premature");
-        require(s.prior == 0 || _settled(settlements[s.prior].status), "SettlementConduit/prior-not-settled");
+        require(s.prior == 0 || _settled(status[s.prior]), "SettlementConduit/prior-not-settled");
         address target = routes[s.ilk][s.path];
         require(target == s.target, "SettlementConduit/route-changed");
 
@@ -450,7 +449,8 @@ contract SettlementConduit {
         p.wad = total;
         p.last = block.timestamp;
 
-        s.status = Status.Executed;
+        status[id] = Status.Executed;
+        delete settlements[id];
 
         address to = dir == Dir.In ? _in(s.path, target, s.wad) : _out(target, s.wad);
         emit Exec(id, s.ilk, s.path, s.wad, to);
@@ -464,8 +464,8 @@ contract SettlementConduit {
     }
 
     /// @dev Whether a leg counts as settled for the purpose of a `prior` dependency.
-    function _settled(Status status) internal pure returns (bool) {
-        return status == Status.Executed || status == Status.Closed;
+    function _settled(Status st) internal pure returns (bool) {
+        return st == Status.Executed || st == Status.Closed;
     }
 
     /// @dev Inflow: pulls `wad` USDS from the buffer of `path` into this contract and joins it into the Vow. On

@@ -133,7 +133,8 @@ rule stop_boundaries() {
     mathint capBefore = conduit.cap[anyIlk][anyDir];
     mathint spentWadBefore = conduit.spent[anyIlk][anyDir].wad;
     mathint spentLastBefore = conduit.spent[anyIlk][anyDir].last;
-    SettlementConduit.Status statusBefore = conduit.settlements[anyId].status;
+    SettlementConduit.Status statusBefore = conduit.status[anyId];
+    mathint wadBefore = conduit.settlements[anyId].wad;
     mathint lookupBefore = conduit.lookup[anyIlk][anyDir][anyRef];
     mathint idsBefore = conduit.ids;
     mathint delayBefore = conduit.delay;
@@ -148,7 +149,8 @@ rule stop_boundaries() {
     assert conduit.cap[anyIlk][anyDir] == capBefore, "stop changed cap";
     assert conduit.spent[anyIlk][anyDir].wad == spentWadBefore && conduit.spent[anyIlk][anyDir].last == spentLastBefore,
         "stop changed spent";
-    assert conduit.settlements[anyId].status == statusBefore, "stop changed a settlement";
+    assert conduit.status[anyId] == statusBefore && conduit.settlements[anyId].wad == wadBefore,
+        "stop changed a settlement";
     assert conduit.lookup[anyIlk][anyDir][anyRef] == lookupBefore, "stop changed lookup";
     assert conduit.ids == idsBefore, "stop changed ids";
     assert conduit.delay == delayBefore, "stop changed delay";
